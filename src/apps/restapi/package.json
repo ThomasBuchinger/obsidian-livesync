@@ -1,0 +1,36 @@
+{
+    "name": "self-hosted-livesync-restapi",
+    "private": true,
+    "version": "1.0.37-restapi",
+    "main": "dist/index.cjs",
+    "type": "module",
+    "scripts": {
+        "dev": "vite -c vite.restapi.config.ts",
+        "build": "vite build -c vite.restapi.config.ts",
+        "preview": "vite preview",
+        "restapi": "node dist/index.cjs",
+        "buildRun": "npm run build && npm run restapi --",
+        "check": "tsc -p tsconfig.json",
+        "test:unit": "cd ../../.. && npx vitest run --config vitest.config.unit.ts src/apps/restapi/restApiOptions.unit.spec.ts src/apps/restapi/settingsBootstrap.unit.spec.ts src/apps/restapi/startupChecks.unit.spec.ts src/apps/restapi/statusProjection.unit.spec.ts src/apps/restapi/applicationIdentity.unit.spec.ts src/apps/restapi/localStateReset.unit.spec.ts src/apps/restapi/nodeIdentity.unit.spec.ts src/apps/restapi/firstSynchronisation.unit.spec.ts src/apps/restapi/remoteProbe.unit.spec.ts src/apps/restapi/deviceAcceptance.unit.spec.ts src/apps/restapi/mainRestApi.unit.spec.ts"
+    },
+    "dependencies": {
+        "@vrtmrz/livesync-commonlib": "0.1.42",
+        "chokidar": "^4.0.0",
+        "octagonal-wheels": "^0.1.55",
+        "pouchdb-adapter-http": "^9.0.0",
+        "pouchdb-adapter-leveldb": "^9.0.0",
+        "pouchdb-core": "^9.0.0",
+        "pouchdb-errors": "^9.0.0",
+        "pouchdb-find": "^9.0.0",
+        "pouchdb-mapreduce": "^9.0.0",
+        "pouchdb-merge": "^9.0.0",
+        "pouchdb-replication": "^9.0.0",
+        "pouchdb-utils": "^9.0.0",
+        "transform-pouch": "^2.0.0"
+    },
+    "devDependencies": {
+        "typescript": "6.0.3",
+        "vite": "^8.0.16",
+        "vitest": "^4.1.11"
+    }
+}

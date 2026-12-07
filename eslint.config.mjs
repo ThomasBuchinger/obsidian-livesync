@@ -11,6 +11,7 @@ const lintProjects = [
     "./tsconfig.json",
     "./src/apps/browser/tsconfig.json",
     "./src/apps/cli/tsconfig.json",
+    "./src/apps/restapi/tsconfig.json",
     "./src/apps/webapp/tsconfig.json",
     "./src/apps/webpeer/tsconfig.app.json",
     "./src/apps/webpeer/tsconfig.node.json",
