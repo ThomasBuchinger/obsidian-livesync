@@ -18,6 +18,12 @@ export interface RestApiOptions {
     readonly deviceName: string;
     readonly nodeId: string;
     readonly firstBootAutoAcceptDevice: boolean;
+    /** The Signature Version 4 access key of the S3 frontend credential pair. */
+    readonly username: string;
+    /** The Signature Version 4 secret key of the S3 frontend credential pair. Environment-only, never logged. */
+    readonly password: string;
+    /** The request body cap of the S3 file API, in bytes. */
+    readonly maxBodySize: number;
 }
 
 export interface ConfigurationFailure {
@@ -31,6 +37,8 @@ export function isConfigurationFailure(value: RestApiOptions | ConfigurationFail
 export const RESTAPI_DEFAULT_HOST = "0.0.0.0";
 export const RESTAPI_DEFAULT_PORT = 30012;
 export const RESTAPI_DEFAULT_LOG_LEVEL_NAME = "notice";
+/** The default request body cap of the S3 file API: 256 MiB. */
+export const RESTAPI_DEFAULT_MAX_BODY_SIZE = 256 * 1024 * 1024;
 
 export const RESTAPI_LOG_LEVEL_NAMES: Readonly<Record<string, LOG_LEVEL>> = {
     debug: LOG_LEVEL_DEBUG,
@@ -53,6 +61,9 @@ export const RESTAPI_ENVIRONMENT_VARIABLES = {
     deviceName: "LIVESYNC_RESTAPI_DEVICE_NAME",
     nodeId: "LIVESYNC_RESTAPI_NODE_ID",
     firstBootAutoAcceptDevice: "LIVESYNC_RESTAPI_FIRST_BOOT_AUTO_ACCEPT_DEVICE",
+    username: "LIVESYNC_RESTAPI_USERNAME",
+    password: "LIVESYNC_RESTAPI_PASSWORD",
+    maxBodySize: "LIVESYNC_RESTAPI_MAX_BODY_SIZE",
 } as const;
 
 export const RESTAPI_FLAG_NAMES = {
@@ -65,10 +76,14 @@ export const RESTAPI_FLAG_NAMES = {
     deviceName: "--device-name",
     nodeId: "--node-id",
     firstBootAutoAcceptDevice: "--first-boot-auto-accept-device",
+    username: "--username",
+    maxBodySize: "--max-body-size",
 } as const;
 
 const RESTAPI_ACCEPTED_FLAGS = Object.values(RESTAPI_FLAG_NAMES).join(", ");
 const RESTAPI_PASSPHRASE_ONLY_ENVIRONMENT = `The decode passphrase is accepted only through the environment variable ${RESTAPI_ENVIRONMENT_VARIABLES.setupPassphrase}, so that it does not appear in process listings or shell histories.`;
+const RESTAPI_PASSWORD_ONLY_ENVIRONMENT = `The S3 frontend password is accepted only through the environment variable ${RESTAPI_ENVIRONMENT_VARIABLES.password}, so that it does not appear in process listings or shell histories.`;
+const RESTAPI_CREDENTIALS_REQUIRED = `The S3 file API requires a frontend credential pair: set the environment variable ${RESTAPI_ENVIRONMENT_VARIABLES.username} and the environment variable ${RESTAPI_ENVIRONMENT_VARIABLES.password}. The username may also be given with ${RESTAPI_FLAG_NAMES.username}, but the password is accepted only through the environment.`;
 const RESTAPI_SWITCH_FLAG = RESTAPI_FLAG_NAMES.firstBootAutoAcceptDevice;
 const RESTAPI_SWITCH_ENVIRONMENT = RESTAPI_ENVIRONMENT_VARIABLES.firstBootAutoAcceptDevice;
 
@@ -115,6 +130,9 @@ function parseRestApiArguments(argumentsList: string[]): restapiParsedArguments 
         const flagName = inlineSeparator === -1 ? argument : argument.slice(0, inlineSeparator);
         if (flagName === "--setup-passphrase") {
             return { flags, failure: RESTAPI_PASSPHRASE_ONLY_ENVIRONMENT };
+        }
+        if (flagName === "--password") {
+            return { flags, failure: RESTAPI_PASSWORD_ONLY_ENVIRONMENT };
         }
         if (!(Object.values(RESTAPI_FLAG_NAMES) as string[]).includes(flagName)) {
             return { flags, failure: `Unknown argument '${argument}'. Accepted flags are: ${RESTAPI_ACCEPTED_FLAGS}.` };
@@ -192,6 +210,27 @@ export function parseRestApiOptions(
         };
     }
 
+    // The S3 frontend credential pair is required at boot. The password follows
+    // the setup-passphrase precedent: environment-only, never a command-line
+    // flag, and never logged.
+    const username = readOption(parsedArguments.flags, environment, RESTAPI_FLAG_NAMES.username, "username");
+    const password = providedValue(environmentValue("password", environment));
+    if (username === undefined || password === undefined) {
+        return { message: RESTAPI_CREDENTIALS_REQUIRED };
+    }
+
+    const maxBodySizeSource = readOption(parsedArguments.flags, environment, RESTAPI_FLAG_NAMES.maxBodySize, "maxBodySize");
+    let maxBodySize = RESTAPI_DEFAULT_MAX_BODY_SIZE;
+    if (maxBodySizeSource !== undefined) {
+        const parsedMaxBodySize = Number.parseInt(maxBodySizeSource, 10);
+        if (Number.isNaN(parsedMaxBodySize) || `${parsedMaxBodySize}` !== maxBodySizeSource || parsedMaxBodySize < 1) {
+            return {
+                message: `Invalid body size cap '${maxBodySizeSource}'. The cap must be a positive whole number of bytes, given with ${RESTAPI_FLAG_NAMES.maxBodySize} or the environment variable ${RESTAPI_ENVIRONMENT_VARIABLES.maxBodySize}.`,
+            };
+        }
+        maxBodySize = parsedMaxBodySize;
+    }
+
     const portSource = readOption(parsedArguments.flags, environment, RESTAPI_FLAG_NAMES.port, "port");
     if (portSource !== undefined) {
         const port = Number.parseInt(portSource, 10);
@@ -237,5 +276,8 @@ export function parseRestApiOptions(
         deviceName,
         nodeId,
         firstBootAutoAcceptDevice,
+        username,
+        password,
+        maxBodySize,
     };
 }

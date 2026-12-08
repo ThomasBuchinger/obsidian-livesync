@@ -1,4 +1,5 @@
 import { NODEINFO_DOCID } from "@vrtmrz/livesync-commonlib/compat/common/types";
+import { resolveWithIgnoreKnownError } from "@vrtmrz/livesync-commonlib/compat/common/utils";
 
 /**
  * The node-info document through which the composition establishes its
@@ -76,4 +77,28 @@ export async function seedNodeIdentity(database: NodeIdentityDatabase, nodeId: s
     } catch {
         return false;
     }
+}
+
+/**
+ * Compose the node-identity database over a raw local PouchDB instance. A
+ * missing node-info document reads as undefined, so the seeding inserts the
+ * pinned identity instead of failing on the first boot of a fresh database.
+ */
+export function createNodeIdentityDatabase(rawLocalDatabase: PouchDB.Database): NodeIdentityDatabase {
+    return {
+        async readNodeInfoDocument(): Promise<NodeIdentityDocument | undefined> {
+            return await resolveWithIgnoreKnownError(
+                rawLocalDatabase.get<NodeIdentityDocument>("_local/obsydian_livesync_nodeinfo") as Promise<NodeIdentityDocument>,
+                undefined
+            );
+        },
+        async writeNodeInfoDocument(document: NodeIdentityDocument): Promise<boolean> {
+            try {
+                await rawLocalDatabase.put(document);
+                return true;
+            } catch {
+                return false;
+            }
+        },
+    };
 }

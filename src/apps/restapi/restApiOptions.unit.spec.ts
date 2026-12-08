@@ -3,6 +3,7 @@ import { LOG_LEVEL_NOTICE } from "octagonal-wheels/common/logger";
 import {
     RESTAPI_DEFAULT_HOST,
     RESTAPI_DEFAULT_PORT,
+    RESTAPI_DEFAULT_MAX_BODY_SIZE,
     RESTAPI_LOG_LEVEL_NAMES,
     RESTAPI_ENVIRONMENT_VARIABLES,
     RESTAPI_FLAG_NAMES,
@@ -20,13 +21,13 @@ function environmentFrom(values: Partial<Record<keyof typeof RESTAPI_ENVIRONMENT
     );
 }
 
-const BASE_ENVIRONMENT = { database: "/srv/db", deviceName: "device", nodeId: "node-a" };
+const BASE_ENVIRONMENT = { database: "/srv/db", deviceName: "device", nodeId: "node-a", username: "s3-user", password: "s3-secret" };
 
 describe("parseRestApiOptions", () => {
     it("returns the defaults with only the required configuration given", () => {
         const result = parseRestApiOptions(
             [],
-            environmentFrom({ database: "/srv/livesync/db", deviceName: "backup-node", nodeId: "node-abc123" })
+            environmentFrom({ database: "/srv/livesync/db", deviceName: "backup-node", nodeId: "node-abc123", username: "s3-user", password: "s3-secret" })
         );
         expect(isConfigurationFailure(result)).toBe(false);
         const options = result as RestApiOptions;
@@ -40,6 +41,9 @@ describe("parseRestApiOptions", () => {
         expect(options.deviceName).toBe("backup-node");
         expect(options.nodeId).toBe("node-abc123");
         expect(options.firstBootAutoAcceptDevice).toBe(false);
+        expect(options.username).toBe("s3-user");
+        expect(options.password).toBe("s3-secret");
+        expect(options.maxBodySize).toBe(RESTAPI_DEFAULT_MAX_BODY_SIZE);
     });
 
     it("requires the node identity with an actionable message when it is absent", () => {
@@ -143,6 +147,8 @@ describe("parseRestApiOptions", () => {
             setupPassphrase: "env-passphrase",
             deviceName: "env-device",
             nodeId: "env-node",
+            username: "env-user",
+            password: "env-secret",
         });
         const argumentsList = [
             RESTAPI_FLAG_NAMES.database,
@@ -271,7 +277,7 @@ describe("parseRestApiOptions", () => {
                     RESTAPI_FLAG_NAMES.port,
                     port,
                 ],
-                {}
+                environmentFrom({ username: "s3-user", password: "s3-secret" })
             );
             expect(isConfigurationFailure(result), `the port '${port}' should be refused`).toBe(true);
             if (isConfigurationFailure(result)) {
@@ -291,7 +297,7 @@ describe("parseRestApiOptions", () => {
                 RESTAPI_FLAG_NAMES.logLevel,
                 "chatty",
             ],
-            {}
+            environmentFrom({ username: "s3-user", password: "s3-secret" })
         );
         expect(isConfigurationFailure(result)).toBe(true);
         if (isConfigurationFailure(result)) {
@@ -303,13 +309,124 @@ describe("parseRestApiOptions", () => {
     it("trims surrounding white space from environment values", () => {
         const result = parseRestApiOptions(
             [],
-            environmentFrom({ database: "  /srv/livesync/db ", deviceName: " device ", nodeId: " node-a " })
+            environmentFrom({ database: "  /srv/livesync/db ", deviceName: " device ", nodeId: " node-a ", username: " s3-user ", password: " s3-secret " })
         );
         expect(isConfigurationFailure(result)).toBe(false);
         if (!isConfigurationFailure(result)) {
             expect(result.databasePath).toBe("/srv/livesync/db");
             expect(result.deviceName).toBe("device");
             expect(result.nodeId).toBe("node-a");
+            expect(result.username).toBe("s3-user");
+            expect(result.password).toBe("s3-secret");
         }
+    });
+
+    it("requires the S3 frontend credential pair at boot with an actionable message", () => {
+        const withoutPassword = parseRestApiOptions([], environmentFrom({ ...BASE_ENVIRONMENT, password: undefined }));
+        expect(isConfigurationFailure(withoutPassword)).toBe(true);
+        if (isConfigurationFailure(withoutPassword)) {
+            expect(withoutPassword.message).toContain(RESTAPI_ENVIRONMENT_VARIABLES.username);
+            expect(withoutPassword.message).toContain(RESTAPI_ENVIRONMENT_VARIABLES.password);
+        }
+        const withoutUsername = parseRestApiOptions([], environmentFrom({ ...BASE_ENVIRONMENT, username: undefined }));
+        expect(isConfigurationFailure(withoutUsername)).toBe(true);
+        if (isConfigurationFailure(withoutUsername)) {
+            expect(withoutUsername.message).toContain(RESTAPI_ENVIRONMENT_VARIABLES.username);
+        }
+        const withoutBoth = parseRestApiOptions([], environmentFrom({ database: "/srv/db", deviceName: "device", nodeId: "node-a" }));
+        expect(isConfigurationFailure(withoutBoth)).toBe(true);
+        if (isConfigurationFailure(withoutBoth)) {
+            expect(withoutBoth.message).toContain(RESTAPI_ENVIRONMENT_VARIABLES.username);
+            expect(withoutBoth.message).toContain(RESTAPI_ENVIRONMENT_VARIABLES.password);
+        }
+    });
+
+    it("treats blank credential values as absent", () => {
+        const blankPassword = parseRestApiOptions([], environmentFrom({ ...BASE_ENVIRONMENT, password: "   " }));
+        expect(isConfigurationFailure(blankPassword)).toBe(true);
+        const blankUsername = parseRestApiOptions(
+            [`${RESTAPI_FLAG_NAMES.username}=  `],
+            environmentFrom({ ...BASE_ENVIRONMENT, username: undefined })
+        );
+        expect(isConfigurationFailure(blankUsername)).toBe(true);
+        if (isConfigurationFailure(blankUsername)) {
+            expect(blankUsername.message).toContain(RESTAPI_ENVIRONMENT_VARIABLES.username);
+        }
+    });
+
+    it("accepts the username from the flag and the password from the environment only", () => {
+        const result = parseRestApiOptions(
+            [RESTAPI_FLAG_NAMES.username, "flag-user"],
+            environmentFrom({ ...BASE_ENVIRONMENT, username: undefined, password: "env-secret" })
+        );
+        expect(isConfigurationFailure(result)).toBe(false);
+        if (!isConfigurationFailure(result)) {
+            expect(result.username).toBe("flag-user");
+            expect(result.password).toBe("env-secret");
+        }
+        // The flag wins over the environment for the username.
+        const flagWins = parseRestApiOptions(
+            [`${RESTAPI_FLAG_NAMES.username}=flag-user`],
+            environmentFrom({ ...BASE_ENVIRONMENT, username: "env-user", password: "env-secret" })
+        );
+        expect(isConfigurationFailure(flagWins)).toBe(false);
+        if (!isConfigurationFailure(flagWins)) {
+            expect(flagWins.username).toBe("flag-user");
+        }
+    });
+
+    it("refuses the password flag with the environment-only guidance", () => {
+        for (const form of ["--password", "--password=value"]) {
+            const result = parseRestApiOptions([form], environmentFrom(BASE_ENVIRONMENT));
+            expect(isConfigurationFailure(result), `the form '${form}' should be refused`).toBe(true);
+            if (isConfigurationFailure(result)) {
+                expect(result.message).toContain(RESTAPI_ENVIRONMENT_VARIABLES.password);
+                expect(result.message).toContain("environment variable");
+            }
+        }
+        const result = parseRestApiOptions(["--password"], {});
+        expect(isConfigurationFailure(result)).toBe(true);
+    });
+
+    it("accepts the body size cap from the flag and the environment, and defaults it to 256 MiB", () => {
+        const defaulted = parseRestApiOptions([], environmentFrom(BASE_ENVIRONMENT));
+        expect(isConfigurationFailure(defaulted)).toBe(false);
+        if (!isConfigurationFailure(defaulted)) {
+            expect(defaulted.maxBodySize).toBe(256 * 1024 * 1024);
+        }
+        const fromFlag = parseRestApiOptions(
+            [`${RESTAPI_FLAG_NAMES.maxBodySize}=1048576`],
+            environmentFrom(BASE_ENVIRONMENT)
+        );
+        expect(isConfigurationFailure(fromFlag)).toBe(false);
+        if (!isConfigurationFailure(fromFlag)) {
+            expect(fromFlag.maxBodySize).toBe(1048576);
+        }
+        const fromEnvironment = parseRestApiOptions(
+            [],
+            environmentFrom({ ...BASE_ENVIRONMENT, maxBodySize: "2097152" })
+        );
+        expect(isConfigurationFailure(fromEnvironment)).toBe(false);
+        if (!isConfigurationFailure(fromEnvironment)) {
+            expect(fromEnvironment.maxBodySize).toBe(2097152);
+        }
+    });
+
+    it("refuses invalid body size cap values", () => {
+        for (const value of ["0", "-5", "abc", "1024.5", "1e4", " 12x "]) {
+            const result = parseRestApiOptions(
+                [`${RESTAPI_FLAG_NAMES.maxBodySize}=${value}`],
+                environmentFrom(BASE_ENVIRONMENT)
+            );
+            expect(isConfigurationFailure(result), `the body size cap '${value}' should be refused`).toBe(true);
+            if (isConfigurationFailure(result)) {
+                expect(result.message).toContain(RESTAPI_ENVIRONMENT_VARIABLES.maxBodySize);
+            }
+        }
+        const fromEnvironment = parseRestApiOptions(
+            [],
+            environmentFrom({ ...BASE_ENVIRONMENT, maxBodySize: "-1" })
+        );
+        expect(isConfigurationFailure(fromEnvironment)).toBe(true);
     });
 });

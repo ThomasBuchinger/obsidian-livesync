@@ -2,7 +2,7 @@ import { REMOTE_RESOURCE_KINDS, NO_INTERACTION, type ReplicationOutcome } from "
 import type { LiveSyncAbstractReplicator } from "@vrtmrz/livesync-commonlib/compat/replication/LiveSyncAbstractReplicator";
 import { getPathFromUXFileInfo } from "@vrtmrz/livesync-commonlib/compat/common/typeUtils";
 import { stripAllPrefixes } from "@vrtmrz/livesync-commonlib/compat/string_and_binary/path";
-import { resolveWithIgnoreKnownError } from "@vrtmrz/livesync-commonlib/compat/common/utils";
+
 import { fs as nodeFs, fsPromises as fs, path } from "@vrtmrz/livesync-commonlib/node";
 import type { StandardIo } from "@vrtmrz/livesync-commonlib/context";
 import {
@@ -23,12 +23,16 @@ import { initialiseServiceModulesCLI } from "@/apps/cli/serviceModules/CLIServic
 import type { ObsidianLiveSyncSettings } from "@vrtmrz/livesync-commonlib/compat/common/types";
 import { withOwnedRemoteResource } from "@/common/ownedRemoteResource";
 import { writeStderrLine } from "@/apps/cli/cliOutput";
-import { createRestApiHost } from "./restApiHost";
+import { createRestApiHost, type S3Surface } from "./restApiHost";
 import { isConfigurationFailure, parseRestApiOptions, type RestApiOptions } from "./restApiOptions";
+import { createCoreGatewayPort, deriveExpectedBucket } from "./s3/corePort";
+import { createGateway } from "./s3/gateway";
+import { INTERNAL_DOCUMENT_PREFIXES } from "./s3/gatewayPolicy";
+import { createS3Adapter } from "./s3/s3Adapter";
 import { initialiseSettingsIfMissing, isSettingsBootstrapCompleted, type SettingsBootstrapPort, type SettingsBootstrapOutcome } from "./settingsBootstrap";
 import { runStartupChecks, isStartupFailure } from "./startupChecks";
 import { resetLocalState, type LocalStateResetPort } from "./localStateReset";
-import { seedNodeIdentity, type NodeIdentityDatabase } from "./nodeIdentity";
+import { createNodeIdentityDatabase, seedNodeIdentity } from "./nodeIdentity";
 import { runFirstSynchronisation, type FirstSynchronisationAttempt } from "./firstSynchronisation";
 import { runRemoteProbe, type RemoteProbeAttempt } from "./remoteProbe";
 import { runDeviceAcceptance, type DeviceAcceptanceView } from "./deviceAcceptance";
@@ -68,6 +72,23 @@ function redactCredentials(value: string): string {
     return value.replace(/\/\/([^@/\s]+)@/gu, "//***@");
 }
 
+/**
+ * The log redactor of the host: URL userinfo credentials, and the S3 frontend
+ * credential pair. The password is never logged; the username is not secret
+ * (Signature Version 4 transmits the access key in every request's credential
+ * scope), but it is redacted in logs as well.
+ */
+function createCredentialRedactor(options: RestApiOptions): (value: string) => string {
+    const secrets = [options.username, options.password].filter((secret) => secret !== "");
+    return (value: string) => {
+        let redacted = redactCredentials(value);
+        for (const secret of secrets) {
+            redacted = redacted.split(secret).join("[redacted]");
+        }
+        return redacted;
+    };
+}
+
 async function checkDatabaseDirectoryUsable(databasePath: string): Promise<string | undefined> {
     try {
         await fs.mkdir(databasePath, { recursive: true });
@@ -105,25 +126,6 @@ async function removeLocalStatePath(pathToRemove: string): Promise<boolean> {
     }
 }
 
-function createNodeIdentityDatabase(rawLocalDatabase: PouchDB.Database): NodeIdentityDatabase {
-    return {
-        async readNodeInfoDocument(): Promise<Record<string, unknown> | undefined> {
-            return await resolveWithIgnoreKnownError(
-                rawLocalDatabase.get<Record<string, unknown>>("_local/obsydian_livesync_nodeinfo") as Promise<Record<string, unknown>>,
-                undefined
-            );
-        },
-        async writeNodeInfoDocument(document: Record<string, unknown>): Promise<boolean> {
-            try {
-                await rawLocalDatabase.put(document);
-                return true;
-            } catch {
-                return false;
-            }
-        },
-    };
-}
-
 async function bootRestApiCore(standardIo: StandardIo, options: RestApiOptions, databasePath: string, settingsPath: string): Promise<RestApiCore | string> {
     // The local state reset has already discarded the previous runtime state;
     // configure the in-memory localStorage after it, so that no stale runtime
@@ -132,9 +134,10 @@ async function bootRestApiCore(standardIo: StandardIo, options: RestApiOptions, 
     const context = new NodeServiceContext(databasePath, standardIo);
     const serviceHubInstance = new NodeServiceHub<NodeServiceContext>(databasePath, context);
     overrideRestApiApplicationIdentity(serviceHubInstance);
+    const redact = createCredentialRedactor(options);
     serviceHubInstance.API.addLog.setHandler((message: unknown, level: LOG_LEVEL) => {
         if (level < options.logLevel) return;
-        writeStderrLine(standardIo, `(${restapiLevelPrefix(level)}) ${redactCredentials(String(message))}`);
+        writeStderrLine(standardIo, `(${restapiLevelPrefix(level)}) ${redact(String(message))}`);
     }, true);
     serviceHubInstance.replication.processSynchroniseResult.addHandler(async () => {
         writeStderrLine(standardIo, `[Info] Replication result received, but not processed automatically by restapi.`);
@@ -165,8 +168,7 @@ async function bootRestApiCore(standardIo: StandardIo, options: RestApiOptions, 
         },
         (core) => [],
         () => [],
-        (core) => {
-            core.services.vault.isTargetFile.addHandler(async (target) => {
+        (core) => {            core.services.vault.isTargetFile.addHandler(async (target) => {
                 const targetPath = stripAllPrefixes(getPathFromUXFileInfo(target));
                 const parts = targetPath.split(path.sep);
                 if (parts.some((part) => part.startsWith("."))) {
@@ -222,7 +224,7 @@ async function restapiRemoteConfiguredFailure(standardIo: StandardIo, core: Rest
     return "No remote is configured in the settings. Import a set-up URI on the first boot, or place a configured settings file.";
 }
 
-async function restapiRemoteProbeFailure(standardIo: StandardIo, core: RestApiCore): Promise<string | undefined> {
+async function restapiRemoteProbeFailure(standardIo: StandardIo, core: RestApiCore, redact: (value: string) => string): Promise<string | undefined> {
     const settings = core.services.setting.currentSettings();
     return await runRemoteProbe({
         probe: async (): Promise<RemoteProbeAttempt> => {
@@ -239,7 +241,7 @@ async function restapiRemoteProbeFailure(standardIo: StandardIo, core: RestApiCo
             }
             const reasonText =
                 typeof checkResult.reason === "string" ? checkResult.reason : JSON.stringify(checkResult.reason);
-            return { status: "unreachable", reason: redactCredentials(reasonText) };
+            return { status: "unreachable", reason: redact(reasonText) };
         },
         report: (message, detail) => {
             if (detail === undefined) {
@@ -258,6 +260,7 @@ async function restapiFirstSynchronisationFailure(
     observedReplication: { last?: ReplicationOutcome }
 ): Promise<string | undefined> {
     let lastOutcome: ReplicationOutcome | undefined;
+    const redact = createCredentialRedactor(options);
     return await runFirstSynchronisation(
         {
             attempt: async (): Promise<FirstSynchronisationAttempt> => {
@@ -298,9 +301,9 @@ async function restapiFirstSynchronisationFailure(
                     : lastOutcome.error === undefined ? "no error detail"
                     : lastOutcome.error instanceof Error ? `${lastOutcome.error.name}: ${lastOutcome.error.message}`
                     : JSON.stringify(lastOutcome.error);
-                writeStderrLine(standardIo, `[Error] ${redactCredentials(failureDetail)}`);
+                writeStderrLine(standardIo, `[Error] ${redact(failureDetail)}`);
                 if (lastOutcome.error instanceof Error && lastOutcome.error.stack) {
-                    writeStderrLine(standardIo, `[Error] ${redactCredentials(lastOutcome.error.stack)}`);
+                    writeStderrLine(standardIo, `[Error] ${redact(lastOutcome.error.stack)}`);
                 }
             },
         },
@@ -394,6 +397,7 @@ export async function mainRestApi(standardIo: StandardIo): Promise<void> {
         process.exit(1);
     }
     const options: RestApiOptions = parsedOptions;
+    const redact = createCredentialRedactor(options);
 
     defaultLoggerEnv.minLogLevel = options.logLevel;
     setGlobalLogFunction(() => undefined);
@@ -451,7 +455,7 @@ export async function mainRestApi(standardIo: StandardIo): Promise<void> {
         },
         prepareSettings: async () => settingsBootstrapOutcomeFailure(await initialiseSettingsIfMissing(bootstrapPort)),
         checkRemoteConfigured: async () => (await ensureBoot()) ?? restapiRemoteConfiguredFailure(standardIo, bootState.core!),
-        checkRemoteReachable: async () => restapiRemoteProbeFailure(standardIo, bootState.core!),
+        checkRemoteReachable: async () => restapiRemoteProbeFailure(standardIo, bootState.core!, redact),
         runFirstUnattendedSynchronisation: async () => restapiFirstSynchronisationFailure(standardIo, bootState.core!, options, observedReplication),
         checkDeviceAcceptance: async () => restapiDeviceAcceptanceFailure(bootState.core!, options.deviceName),
     };
@@ -470,6 +474,37 @@ export async function mainRestApi(standardIo: StandardIo): Promise<void> {
 
     const statusPort = createRestApiStatusPort(standardIo, restapiCore, observedReplication);
 
+    // The S3 surface is served only when the active remote configuration
+    // carries a bucket identifier; remote kinds without one (P2P, direct file
+    // access) are refused at start-up, and the host then answers plain errors
+    // instead of S3 error documents.
+    const expectedBucket = deriveExpectedBucket(restapiCore.services.setting.currentSettings());
+    let s3Surface: S3Surface | undefined;
+    if (expectedBucket === undefined) {
+        writeStderrLine(standardIo, `[S3] The active remote configuration carries no bucket identifier; the S3 file API is disabled.`);
+    } else {
+        const s3Log = (message: string, error?: unknown) => {
+            if (error === undefined) {
+                writeStderrLine(standardIo, `[S3] ${redact(message)}`);
+            } else {
+                writeStderrLine(standardIo, `[S3] ${redact(message)}`, error);
+            }
+        };
+        const gatewayPort = createCoreGatewayPort({ core: restapiCore, nodeId: options.nodeId, log: s3Log });
+        s3Surface = {
+            bucket: expectedBucket,
+            handler: createS3Adapter({
+                gateway: createGateway(gatewayPort),
+                bucket: expectedBucket,
+                username: options.username,
+                password: options.password,
+                maxBodySize: options.maxBodySize,
+                log: s3Log,
+            }),
+        };
+        writeStderrLine(standardIo, `[S3] Serving the S3 file API for bucket '${expectedBucket}'.`);
+    }
+
     const host = createRestApiHost(options, {
         log: (message, error) => {
             if (error === undefined) {
@@ -479,6 +514,24 @@ export async function mainRestApi(standardIo: StandardIo): Promise<void> {
             }
         },
         statusProjection: () => buildStatusProjection(statusPort),
+        fileCount: async () => {
+            // Count the same population the S3 listing enumerates: the live,
+            // non-internal documents of the local database.
+            try {
+                let count = 0;
+                for await (const doc of restapiCore.services.database.localDatabase.findAllNormalDocs()) {
+                    if (doc._deleted || doc.deleted) continue;
+                    const rawPath = typeof doc.path === "string" ? doc.path : "";
+                    if (INTERNAL_DOCUMENT_PREFIXES.some((prefix) => rawPath.startsWith(prefix))) continue;
+                    count++;
+                }
+                return count;
+            } catch (error) {
+                writeStderrLine(standardIo, `[Host] The home page file count read failed:`, error);
+                return null;
+            }
+        },
+        s3: s3Surface,
     });
 
     const shutdown = async (signal: string) => {

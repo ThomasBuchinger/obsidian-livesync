@@ -11,9 +11,10 @@
         "restapi": "node dist/index.cjs",
         "buildRun": "npm run build && npm run restapi --",
         "check": "tsc -p tsconfig.json",
-        "test:unit": "cd ../../.. && npx vitest run --config vitest.config.unit.ts src/apps/restapi/restApiOptions.unit.spec.ts src/apps/restapi/settingsBootstrap.unit.spec.ts src/apps/restapi/startupChecks.unit.spec.ts src/apps/restapi/statusProjection.unit.spec.ts src/apps/restapi/applicationIdentity.unit.spec.ts src/apps/restapi/localStateReset.unit.spec.ts src/apps/restapi/nodeIdentity.unit.spec.ts src/apps/restapi/firstSynchronisation.unit.spec.ts src/apps/restapi/remoteProbe.unit.spec.ts src/apps/restapi/deviceAcceptance.unit.spec.ts src/apps/restapi/mainRestApi.unit.spec.ts"
+        "test:unit": "cd ../../.. && npx vitest run --config vitest.config.unit.ts src/apps/restapi/restApiOptions.unit.spec.ts src/apps/restapi/settingsBootstrap.unit.spec.ts src/apps/restapi/startupChecks.unit.spec.ts src/apps/restapi/statusProjection.unit.spec.ts src/apps/restapi/homePage.unit.spec.ts src/apps/restapi/restApiHost.unit.spec.ts src/apps/restapi/applicationIdentity.unit.spec.ts src/apps/restapi/localStateReset.unit.spec.ts src/apps/restapi/nodeIdentity.unit.spec.ts src/apps/restapi/firstSynchronisation.unit.spec.ts src/apps/restapi/remoteProbe.unit.spec.ts src/apps/restapi/deviceAcceptance.unit.spec.ts src/apps/restapi/s3/gatewayPolicy.unit.spec.ts src/apps/restapi/s3/gateway.unit.spec.ts src/apps/restapi/s3/signatureVerification.unit.spec.ts src/apps/restapi/mainRestApi.unit.spec.ts"
     },
     "dependencies": {
+        "@smithy/signature-v4": "^5.3.12",
         "@vrtmrz/livesync-commonlib": "0.1.42",
         "chokidar": "^4.0.0",
         "octagonal-wheels": "^0.1.55",

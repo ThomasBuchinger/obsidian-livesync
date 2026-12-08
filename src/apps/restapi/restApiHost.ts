@@ -1,10 +1,27 @@
 import http from "node:http";
 import type { RestApiOptions } from "./restApiOptions";
 import type { StatusProjection } from "./statusProjection";
+import type { S3RequestHandler } from "./s3/s3Adapter";
+import { renderHomePage } from "./homePage";
+
+/**
+ * The S3 surface of the host: the configured bucket name and the protocol
+ * adapter serving it. The surface is present only when the active remote
+ * configuration carries a bucket identifier; remote kinds without one (P2P,
+ * direct file access) are refused at start-up and leave it undefined.
+ */
+export interface S3Surface {
+    readonly bucket: string;
+    readonly handler: S3RequestHandler;
+}
 
 export interface HostPorts {
     log(message: string, error?: unknown): void;
     statusProjection(): Promise<StatusProjection>;
+    /** The amount of files which exist, shown on the home page, or null when it cannot be read. */
+    fileCount(): Promise<number | null>;
+    /** The S3 surface, or undefined when the host does not serve S3. */
+    s3?: S3Surface;
 }
 
 export interface RestApiHost {
@@ -12,7 +29,7 @@ export interface RestApiHost {
     stop(): Promise<void>;
 }
 
-const RESTAPI_RESERVED_PATHS = ["/healthz", "/_status"] as const;
+const RESTAPI_RESERVED_PATHS = ["/", "/healthz", "/_status"] as const;
 const RESTAPI_STOP_DRAIN_MS = 5000;
 
 function json(response: http.ServerResponse, status: number, payload: unknown): void {
@@ -25,40 +42,89 @@ function delay(ms: number): Promise<void> {
     return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+/** The first path segment of a raw origin-form path, percent-decoded. */
+function firstPathSegment(rawPath: string): string {
+    const segment = rawPath.slice(1).split("/")[0] ?? "";
+    try {
+        return decodeURIComponent(segment);
+    } catch {
+        return segment;
+    }
+}
+
 export function createRestApiHost(options: RestApiOptions, ports: HostPorts): RestApiHost {
     let listening = false;
     const server = http.createServer((request, response) => {
         const method = request.method ?? "GET";
-        const url = new URL(request.url ?? "/", "http://restapi.invalid");
-        const path = url.pathname;
-        if (method !== "GET") {
-            response.setHeader("allow", "GET");
-            json(response, 405, { error: `${method} is not supported on ${path}` });
+        const rawTarget = request.url ?? "/";
+        const queryIndex = rawTarget.indexOf("?");
+        const rawPath = queryIndex === -1 ? rawTarget : rawTarget.slice(0, queryIndex);
+
+        // Reserved paths are matched before bucket interpretation, except when
+        // the first path segment equals the configured bucket name.
+        const isReserved =
+            RESTAPI_RESERVED_PATHS.some((reserved) => reserved === rawPath) && firstPathSegment(rawPath) !== ports.s3?.bucket;
+        if (isReserved) {
+            if (method !== "GET") {
+                response.setHeader("allow", "GET");
+                json(response, 405, { error: `${method} is not supported on ${rawPath}` });
+                return;
+            }
+            if (rawPath === "/healthz") {
+                response.statusCode = 200;
+                response.end();
+                return;
+            }
+            if (rawPath === "/") {
+                // The home page: the endpoint follows the Host header the client
+                // used, falling back to the bind address.
+                const endpoint = `http://${request.headers.host ?? `${options.host}:${options.port}`}`;
+                Promise.all([ports.statusProjection(), ports.fileCount()])
+                    .then(([projection, fileCount]) => {
+                        response.statusCode = 200;
+                        response.setHeader("content-type", "text/html; charset=utf-8");
+                        response.end(renderHomePage({ status: projection, fileCount, endpoint, bucket: ports.s3?.bucket }));
+                    })
+                    .catch((error) => {
+                        ports.log("Failed to build the home page.", error);
+                        if (!response.headersSent) {
+                            response.statusCode = 500;
+                            response.setHeader("content-type", "text/plain; charset=utf-8");
+                            response.end("The home page is temporarily unavailable.");
+                        } else {
+                            response.end();
+                        }
+                    });
+                return;
+            }
+            ports
+                .statusProjection()
+                .then((projection) => {
+                    json(response, 200, projection);
+                })
+                .catch((error) => {
+                    ports.log("Failed to build the status projection.", error);
+                    if (!response.headersSent) {
+                        json(response, 500, { error: "Status is temporarily unavailable." });
+                    } else {
+                        response.end();
+                    }
+                });
             return;
         }
-        if (!RESTAPI_RESERVED_PATHS.some((reserved) => reserved === path)) {
+        if (ports.s3 === undefined) {
+            // S3 is not served: plain errors, never S3 error documents.
             response.statusCode = 404;
             response.end();
             return;
         }
-        if (path === "/healthz") {
-            response.statusCode = 200;
+        void ports.s3.handler.handle(request, response).catch((error) => {
+            ports.log("The S3 adapter failed while serving a request.", error);
+            if (!response.headersSent) {
+                response.statusCode = 500;
+            }
             response.end();
-            return;
-        }
-        ports
-            .statusProjection()
-            .then((projection) => {
-                json(response, 200, projection);
-            })
-            .catch((error) => {
-                ports.log("Failed to build the status projection.", error);
-                if (!response.headersSent) {
-                    json(response, 500, { error: "Status is temporarily unavailable." });
-                } else {
-                    response.end();
-                }
-            });
+        });
     });
     server.on("error", (error) => ports.log(`The host reporting an error while serving: ${String(error)}`));
 

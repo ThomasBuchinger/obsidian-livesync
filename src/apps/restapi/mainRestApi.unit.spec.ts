@@ -13,6 +13,8 @@ vi.mock("@vrtmrz/livesync-commonlib/compat/API/processSetting", () => ({
 const SET_UP_URI = "obsidian://setuplivesync?settings=unit-encoded";
 const SET_UP_PASSPHRASE = "unit pass phrase";
 const NODE_ID = "restapi-unit-node";
+const S3_USERNAME = "restapi-s3-user";
+const S3_PASSWORD = "restapi-s3-secret";
 
 const asDecoded = (value: unknown) => value as Awaited<ReturnType<typeof decodeSettingsFromSetupURI>>;
 
@@ -60,6 +62,11 @@ describe("restapi main bootstrap", () => {
         databasePath = join(directory, "database");
         settingsPath = join(databasePath, ".livesync/settings.json");
         standardIo = createStandardIoMock();
+        // The S3 frontend credential pair is required at boot; the tests below
+        // never reach the S3 surface, but the options parse refuses the boot
+        // without it.
+        process.env.LIVESYNC_RESTAPI_USERNAME = S3_USERNAME;
+        process.env.LIVESYNC_RESTAPI_PASSWORD = S3_PASSWORD;
     });
 
     afterEach(async () => {
@@ -125,6 +132,8 @@ describe("restapi main bootstrap", () => {
         expect(lines).toContain("Database: http://127.0.0.1:1/restapi-probe");
         expect(lines).toContain("Start-up check 'remoteReachable' failed");
         expect(lines).toContain(`[Identity] This device's node identity is '${NODE_ID}'.`);
+        // The S3 frontend password is never logged.
+        expect(lines).not.toContain(S3_PASSWORD);
 
         const savedSettings = JSON.parse(await readFile(settingsPath, "utf-8"));
         expect(savedSettings.isConfigured).toBe(true);
@@ -135,6 +144,33 @@ describe("restapi main bootstrap", () => {
         expect(savedSettings.syncOnSave).toBe(false);
         expect(savedSettings.useIndexedDBAdapter).toBe(false);
         expect(savedSettings.disableCheckingConfigMismatch).toBe(true);
+    });
+
+    it("refuses the boot without the S3 frontend credential pair, before loading the core", async () => {
+        delete process.env.LIVESYNC_RESTAPI_USERNAME;
+        delete process.env.LIVESYNC_RESTAPI_PASSWORD;
+        process.argv = [
+            "node",
+            "restapi",
+            "--database",
+            databasePath,
+            "--device-name",
+            "restapi-unit",
+            `--node-id=${NODE_ID}`,
+        ];
+        process.exitCode = undefined;
+        vi.spyOn(process, "exit").mockImplementation((code) => {
+            throw new Error(`__EXIT__:${code ?? 0}`);
+        });
+
+        await expect(mainRestApi(standardIo)).rejects.toThrow("__EXIT__:1");
+
+        const lines = stderrLines(standardIo).join("\n");
+        expect(lines).toContain("LIVESYNC_RESTAPI_USERNAME");
+        expect(lines).toContain("LIVESYNC_RESTAPI_PASSWORD");
+        // The refusal precedes every boot side effect: no database is created
+        // and no core is loaded.
+        expect(lines).not.toContain("Database Path:");
     });
 
     it("imports the pinned node identity into the local database's node-info document", async () => {

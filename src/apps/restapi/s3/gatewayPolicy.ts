@@ -3,6 +3,7 @@ import {
     isReplicationCompleted,
     type ReplicationOutcome,
 } from "@vrtmrz/livesync-commonlib/replication";
+import { CHeader, ICHeader, ICXHeader, PSCHeader } from "@vrtmrz/livesync-commonlib/compat/common/models/fileaccess.const";
 
 /**
  * The gateway's typed failure reasons — exactly eight, defined by this feature
@@ -256,17 +257,29 @@ export function formatETag(revision: string): string {
 }
 
 /**
+ * The internal document namespaces of the document model: chunks (`h:`),
+ * internal metadata (`i:`), customisation sync metadata (`ix:`), and plugin
+ * metadata (`ps:`). Keys carrying one of these prefixes never name a Vault
+ * file, and the device's internal documents must never leak through the
+ * surface, so the gateway rejects them as invalid keys, and the core port
+ * excludes documents whose raw path carries one from the listing.
+ */
+export const INTERNAL_DOCUMENT_PREFIXES = [CHeader, ICHeader, ICXHeader, PSCHeader];
+
+/**
  * Map an S3 object key onto a Vault path. Keys map one-to-one onto Vault
  * paths: the S3 key `a/b.md` is the Vault path `/a/b.md`. Empty keys,
  * leading-slash keys, and trailing-slash keys are rejected, and so are keys
- * carrying empty path segments. The mapping then applies the device's existing
- * path-identity rules unchanged, through the core's document identities.
+ * carrying empty path segments and keys addressing the internal document
+ * namespaces. The mapping then applies the device's existing path-identity
+ * rules unchanged, through the core's document identities.
  */
 export function mapKeyToVaultPath(key: VaultKey): string | null {
     if (key === "") return null;
     if (key.startsWith("/")) return null;
     if (key.endsWith("/")) return null;
     if (key.split("/").some((segment) => segment === "")) return null;
+    if (INTERNAL_DOCUMENT_PREFIXES.some((prefix) => key.startsWith(prefix))) return null;
     return key;
 }
 
@@ -309,7 +322,11 @@ export function filterAndPaginateEntries(entries: readonly ListingEntry[], param
     }
 
     const pageCount = Math.min(maxKeys, virtualKinds.length);
-    const isTruncated = virtualKinds.length > maxKeys;
+    // A zero-key page can never advance a pagination loop: a truncated
+    // zero-key page would hand back a token resuming at the same position
+    // forever, so an empty request for zero keys answers an empty, complete
+    // listing instead.
+    const isTruncated = maxKeys > 0 && virtualKinds.length > maxKeys;
     let nextContinuationToken: string | undefined;
     if (isTruncated) {
         // Resume strictly before the key which produced the first unreturned
