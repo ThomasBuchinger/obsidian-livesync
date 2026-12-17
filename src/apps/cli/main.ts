@@ -1,6 +1,6 @@
 import { useP2PSettingsPreparation } from "@/serviceFeatures/useP2PSettingsPreparation";
 import { NodeServiceContext, NodeServiceHub } from "./services/NodeServiceHub";
-import { LiveSyncBaseCore, type StartupDatabaseOptions } from "@/LiveSyncBaseCore";
+import { LiveSyncBaseCore } from "@/LiveSyncBaseCore";
 import { initialiseServiceModulesCLI } from "./serviceModules/CLIServiceModules";
 import {
     LOG_LEVEL_VERBOSE,
@@ -18,8 +18,14 @@ import {
     LOG_LEVEL_NOTICE,
 } from "octagonal-wheels/common/logger";
 import { runCommand } from "./commands/runCommand";
-import { isCLICommand } from "./commands/types";
+import {
+    getJournalMaintenanceArgumentUsage,
+    isCLICommand,
+    isFetchCommand,
+    parseJournalMaintenanceRequest,
+} from "./commands/types";
 import type { CLICommand, CLICommandContext, CLIOptions } from "./commands/types";
+import { getVaultSyncMode } from "./commands/vaultSyncModes";
 import { getForceRequirementError } from "./commands/utils";
 import { getPathFromUXFileInfo } from "@vrtmrz/livesync-commonlib/compat/common/typeUtils";
 import { stripAllPrefixes } from "@vrtmrz/livesync-commonlib/compat/string_and_binary/path";
@@ -29,6 +35,7 @@ import { parseFilePath, type FilePath } from "@vrtmrz/livesync-commonlib/storage
 import { useP2PReplicatorFeature, type UseP2PReplicatorResult } from "@vrtmrz/livesync-commonlib/p2p";
 import { useOfflineScanner } from "@vrtmrz/livesync-commonlib/compat/serviceFeatures/offlineScanner";
 import type { ReplicationSchedulingControl } from "@/serviceFeatures/replicationScheduling";
+import { registerDatabaseOpenAfterSettings } from "@/serviceFeatures/startupDatabase";
 import { createNodeStandardIo, fsPromises as fs, path } from "@vrtmrz/livesync-commonlib/node";
 import type { StandardIo } from "@vrtmrz/livesync-commonlib/context";
 import { writeStderrLine, writeStdoutLine } from "./cliOutput";
@@ -56,47 +63,6 @@ import {
 
 const SETTINGS_FILE = ".livesync/settings.json";
 
-interface CLIVaultSyncMode {
-    readonly watchFiles: boolean;
-    readonly reflectReplicationResults: boolean;
-    readonly scanOnStartup?: boolean;
-    readonly startupDatabaseOptions: StartupDatabaseOptions;
-}
-
-// Commands which synchronise a physical Vault with the local database.
-const VAULT_SYNC_MODES: Readonly<Partial<Record<CLICommand, CLIVaultSyncMode>>> = {
-    daemon: {
-        watchFiles: true,
-        reflectReplicationResults: true,
-        startupDatabaseOptions: { ignoreSuspending: false, continueOnFileFailure: true },
-    },
-    mirror: {
-        watchFiles: false,
-        reflectReplicationResults: false,
-        startupDatabaseOptions: { ignoreSuspending: true, continueOnFileFailure: false },
-    },
-    rebuild: {
-        watchFiles: false,
-        reflectReplicationResults: false,
-        scanOnStartup: false,
-        startupDatabaseOptions: {
-            ignoreSuspending: false,
-            continueOnFileFailure: false,
-            discardReplicationResultSnapshotOnReset: true,
-        },
-    },
-    fetch: {
-        watchFiles: false,
-        reflectReplicationResults: true,
-        scanOnStartup: false,
-        startupDatabaseOptions: {
-            ignoreSuspending: false,
-            continueOnFileFailure: false,
-            discardReplicationResultSnapshotOnReset: true,
-        },
-    },
-};
-
 defaultLoggerEnv.minLogLevel = LOG_LEVEL_DEBUG;
 
 /** Injectable command boundary used by CLI integration probes. */
@@ -120,12 +86,17 @@ Commands:
     sync                    Run one replication cycle and exit
     journal-skip <journal-key>
                             Retry replication, skip only the matching stopped Journal, and resume
+    journal-rescan <send|receive>
+                            Rescan Object Storage Journal history while preserving transfer history
+    journal-reset <send|receive|both>
+                            Clear local Object Storage Journal history (requires --force)
     p2p-peers <timeout>     Show discovered peers as [peer]\t<peer-id>\t<peer-name>
     p2p-sync <peer> <timeout>
                             Sync with the specified peer-id or peer-name
     p2p-host                Start P2P host mode and wait until interrupted
     rebuild                 Rebuild local and remote databases from the selected Vault (requires --force)
     fetch                   Replace the local database with remote state and reflect it to the Vault (requires --force)
+    fetch-fast              Stream CouchDB changes into a fresh local database and reflect it to the Vault (requires --force)
     push <src> <dst>        Push local file <src> into local database path <dst>
     pull <src> <dst>        Pull file <src> from local database into local file <dst>
     pull-rev <src> <dst> <rev>   Pull file <src> at specific revision <rev> into local file <dst>
@@ -158,9 +129,10 @@ Commands:
                             Show remote database status
 
 Options:
-  --vault <path>, -V <path>  (daemon/mirror/rebuild/fetch/resolve) Path to the vault directory containing .md files
+  --vault <path>, -V <path>  (daemon/mirror/sync/Journal commands/rebuild/fetch/fetch-fast/resolve) Select the Vault path
                               (defaults to database-path; allows separate PouchDB and vault dirs)
-  --force, -f             Required for rebuild and fetch because they replace databases
+  --force, -f             Required for rebuild, fetch, fetch-fast, and journal-reset
+  --delete-remote-deleted (fetch-fast only) Apply logical deletions to the Vault, even over unsynchronised edits
   --interval <N>, -i <N>  (daemon only) Poll CouchDB every N seconds instead of using the _changes feed
   --write-settings         Write setting changes after a successful command
   --include-db-like-dirs    Include user directories whose names resemble database directories
@@ -202,6 +174,24 @@ Examples:
     );
 }
 
+function getJournalArgumentError(options: CLIOptions): string | undefined {
+    const { command, commandArgs } = options;
+    if (command !== "journal-rescan" && command !== "journal-reset") return undefined;
+    if (!parseJournalMaintenanceRequest(command, commandArgs)) {
+        return `${command} requires one argument: ${getJournalMaintenanceArgumentUsage(command)}`;
+    }
+    const unsupported = [
+        ["--interval", options.interval !== undefined],
+        ["--write-settings", options.writeSettings],
+        ["--include-db-like-dirs", options.includeDbLikeDirs],
+        ["--compat-remote-admin-exit-zero", options.compatRemoteAdminExitZero],
+    ] as const;
+    for (const [flag, supplied] of unsupported) {
+        if (supplied) return `${flag} is not available with ${command}`;
+    }
+    return command === "journal-rescan" ? getForceRequirementError(command, options.force) : undefined;
+}
+
 export function parseArgs(standardIo: StandardIo = createNodeStandardIo()): CLIOptions {
     const args = process.argv.slice(2);
 
@@ -216,6 +206,7 @@ export function parseArgs(standardIo: StandardIo = createNodeStandardIo()): CLIO
     let verbose = false;
     let debug = false;
     let force = false;
+    let deleteRemoteDeleted = false;
     let writeSettings = false;
     let compatRemoteAdminExitZero = false;
     let includeDbLikeDirs = false;
@@ -275,6 +266,9 @@ export function parseArgs(standardIo: StandardIo = createNodeStandardIo()): CLIO
             case "-f":
                 force = true;
                 break;
+            case "--delete-remote-deleted":
+                deleteRemoteDeleted = true;
+                break;
             case "--write-settings":
                 writeSettings = true;
                 break;
@@ -307,6 +301,15 @@ export function parseArgs(standardIo: StandardIo = createNodeStandardIo()): CLIO
         }
     }
 
+    if (deleteRemoteDeleted && command !== "fetch-fast") {
+        writeStderrLine(standardIo, "Error: --delete-remote-deleted is only available with fetch-fast");
+        process.exit(1);
+    }
+    if (command === "fetch-fast" && commandArgs.length > 0) {
+        writeStderrLine(standardIo, `Error: Unexpected argument for fetch-fast: '${commandArgs[0]}'`);
+        process.exit(1);
+    }
+
     if (!databasePath && command !== "init-settings") {
         writeStderrLine(standardIo, "Error: database-path is required");
         process.exit(1);
@@ -317,13 +320,14 @@ export function parseArgs(standardIo: StandardIo = createNodeStandardIo()): CLIO
         process.exit(1);
     }
 
-    return {
+    const options: CLIOptions = {
         databasePath,
         vaultPath,
         settingsPath,
         verbose,
         debug,
         force,
+        deleteRemoteDeleted,
         writeSettings,
         compatRemoteAdminExitZero,
         includeDbLikeDirs,
@@ -331,6 +335,12 @@ export function parseArgs(standardIo: StandardIo = createNodeStandardIo()): CLIO
         commandArgs,
         interval,
     };
+    const journalArgumentError = getJournalArgumentError(options);
+    if (journalArgumentError) {
+        writeStderrLine(standardIo, `Error: ${journalArgumentError}`);
+        process.exit(1);
+    }
+    return options;
 }
 
 async function createDefaultSettingsFile(options: CLIOptions, standardIo: StandardIo) {
@@ -369,7 +379,7 @@ export async function main(
         process.exitCode = 1;
         return;
     }
-    const vaultSyncMode = VAULT_SYNC_MODES[options.command];
+    const vaultSyncMode = getVaultSyncMode(options.command);
     if (options.interval && options.command !== "daemon") {
         writeStderrLine(
             standardIo,
@@ -485,7 +495,7 @@ export async function main(
     };
 
     // Create service context and hub
-    const context = new NodeServiceContext(databasePath, standardIo, vaultPath);
+    const context = new NodeServiceContext(databasePath, standardIo, vaultPath, options.command);
     const serviceHubInstance = new NodeServiceHub<NodeServiceContext>(databasePath, context);
     serviceHubInstance.API.addLog.setHandler((message: unknown, level: LOG_LEVEL) => {
         let levelStr = "";
@@ -621,15 +631,15 @@ export async function main(
                     return true;
                 }, 0);
             }
-        },
-        vaultSyncMode?.startupDatabaseOptions
+            registerDatabaseOpenAfterSettings(core);
+        }
     );
     if (!replicationScheduling) {
         throw new Error("Replication scheduling was not provided during core feature composition.");
     }
 
     let initialFetchPathIdentity: 0 | 1 | undefined;
-    if (options.command === "fetch") {
+    if (isFetchCommand(options.command)) {
         core.services.appLifecycle.onSettingLoaded.addHandler(async () => {
             const settings = core.services.setting.currentSettings();
             const version = await resolveInitialFetchPathIdentity(settings, () =>
@@ -694,7 +704,7 @@ export async function main(
                 };
                 const details = legacyIssues.map((issue) => `${issue.path}: ${reasons[issue.reason]}`).join("; ");
                 const advice =
-                    "Preserve these files, back up unique edits, and verify the authoritative source before choosing fetch --force or rebuild --force.";
+                    "Preserve these files, back up unique edits, and verify the authoritative source before choosing fetch --force, fetch-fast --force, or rebuild --force.";
                 const blocked =
                     !isReconstructionCommand(options.command) &&
                     (isMutatingCommand(options.command) || options.writeSettings);

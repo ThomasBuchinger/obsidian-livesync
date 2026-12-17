@@ -38,6 +38,9 @@
     "test:fetch-database-continuity": {
         "test": ["test-fetch-database-continuity.ts"]
     },
+    "test:fetch-fast": {
+        "test": ["test-fetch-fast.ts"]
+    },
     "test:fetch-on-demand-chunks": {
         "test": ["test-fetch-on-demand-chunks.ts"]
     },
@@ -137,6 +140,9 @@
     },
     "test:journal-receive-failure": {
         "test": ["test-journal-receive-failure.ts"]
+    },
+    "test:journal-rescan-reset": {
+        "test": ["test-journal-rescan-reset.ts"]
     },
     "test:e2e-matrix": {
         "test": ["test-e2e-two-vaults-matrix.ts"]

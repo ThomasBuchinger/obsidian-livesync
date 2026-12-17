@@ -3,11 +3,57 @@ import type { ObsidianLiveSyncSettings } from "@vrtmrz/livesync-commonlib/compat
 import type { NodeServiceContext } from "@/apps/cli/services/NodeServiceContext";
 import type { UseP2PReplicatorResult } from "@vrtmrz/livesync-commonlib/p2p";
 import type { ReplicationSchedulingControl } from "@/serviceFeatures/replicationScheduling";
+import type { StartupScanPolicy } from "@vrtmrz/livesync-commonlib/compat/services/base/ControlService";
+import type {
+    JournalHistoryScope,
+    JournalRescanDirection,
+} from "@vrtmrz/livesync-commonlib/compat/replication/journal/JournalSyncTypes";
+
+/** Scan and snapshot handling chosen by the CLI command. */
+export type CLIStartupDatabaseOptions = Pick<StartupScanPolicy, "ignoreSuspending" | "continueOnFileFailure"> & {
+    readonly discardReplicationResultSnapshotOnReset?: boolean;
+};
+
+/** Vault synchronisation mode owned by the CLI command table. */
+export interface CLIVaultSyncMode {
+    readonly watchFiles: boolean;
+    readonly reflectReplicationResults: boolean;
+    readonly scanOnStartup?: boolean;
+    readonly startupDatabaseOptions: CLIStartupDatabaseOptions;
+}
+
+export type FetchCommand = "fetch" | "fetch-fast";
+export type JournalMaintenanceCommand = "journal-rescan" | "journal-reset";
+
+type JournalMaintenanceRequest =
+    | { command: "journal-rescan"; direction: JournalRescanDirection }
+    | { command: "journal-reset"; scope: JournalHistoryScope };
+
+export function getJournalMaintenanceArgumentUsage(command: JournalMaintenanceCommand): string {
+    return command === "journal-rescan" ? "<send|receive>" : "<send|receive|both>";
+}
+
+/** Parse the one required direction or scope shared by CLI argument and handler validation. */
+export function parseJournalMaintenanceRequest(
+    command: JournalMaintenanceCommand,
+    commandArgs: readonly string[]
+): JournalMaintenanceRequest | undefined {
+    if (commandArgs.length !== 1) return undefined;
+    const [value] = commandArgs;
+    if (command === "journal-rescan") {
+        return value === "send" || value === "receive" ? { command, direction: value } : undefined;
+    }
+    if (value === "send" || value === "receive" || value === "both") {
+        return { command, scope: value };
+    }
+    return undefined;
+}
 
 export type CLICommand =
     | "daemon"
     | "sync"
     | "journal-skip"
+    | JournalMaintenanceCommand
     | "p2p-peers"
     | "p2p-sync"
     | "p2p-host"
@@ -24,7 +70,7 @@ export type CLICommand =
     | "resolve"
     | "mirror"
     | "rebuild"
-    | "fetch"
+    | FetchCommand
     | "remote-add"
     | "remote-rm"
     | "remote-ls"
@@ -37,6 +83,10 @@ export type CLICommand =
     | "remote-status"
     | "init-settings";
 
+export function isFetchCommand(command: CLICommand): command is FetchCommand {
+    return command === "fetch" || command === "fetch-fast";
+}
+
 export interface CLIOptions {
     databasePath?: string;
     vaultPath?: string;
@@ -44,6 +94,8 @@ export interface CLIOptions {
     verbose?: boolean;
     debug?: boolean;
     force?: boolean;
+    /** One explicit fetch-fast invocation may apply retained logical deletions to the Vault. */
+    deleteRemoteDeleted?: boolean;
     writeSettings?: boolean;
     /** Restore the former zero exit code after a returned remote-administration verification failure. */
     compatRemoteAdminExitZero?: boolean;
@@ -91,6 +143,8 @@ export const VALID_COMMANDS = new Set([
     "daemon",
     "sync",
     "journal-skip",
+    "journal-rescan",
+    "journal-reset",
     "p2p-peers",
     "p2p-sync",
     "p2p-host",
@@ -108,6 +162,7 @@ export const VALID_COMMANDS = new Set([
     "mirror",
     "rebuild",
     "fetch",
+    "fetch-fast",
     "remote-add",
     "remote-rm",
     "remote-ls",

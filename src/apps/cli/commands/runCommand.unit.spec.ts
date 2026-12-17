@@ -47,6 +47,7 @@ function createCoreMock() {
     } as any;
     return {
         services: {
+            API: { getAppID: () => "test-app" },
             context: {
                 standardIo: createStandardIoMock(),
             },
@@ -125,6 +126,8 @@ function createCoreMock() {
             rebuilder: {
                 $rebuildEverything: vi.fn(async () => undefined),
                 $fetchLocal: vi.fn(async () => undefined),
+                $fetchLocalDBFast: vi.fn(async () => undefined),
+                clearFastFetchCheckpoint: vi.fn(async () => undefined),
             },
         },
     } as any;
@@ -149,6 +152,8 @@ function createJournalReplicatorMock(stoppedJournal: unknown) {
     const replicator = Object.create(LiveSyncJournalReplicator.prototype) as any;
     replicator.getStoppedJournal = vi.fn(() => stoppedJournal);
     replicator.skipStoppedJournalAndResume = vi.fn(async () => true);
+    replicator.rescanJournal = vi.fn(async () => "completed");
+    replicator.resetJournalHistory = vi.fn(async () => "completed");
     return replicator;
 }
 
@@ -528,7 +533,7 @@ describe("runCommand abnormal cases", () => {
         });
     });
 
-    it.each(["rebuild", "fetch"] as const)("requires --force before activating for %s", async (command) => {
+    it.each(["rebuild", "fetch", "fetch-fast"] as const)("checks --force before %s activation", async (command) => {
         const core = createCoreMock();
         const activated = vi.fn(() => Promise.resolve());
         Object.defineProperty(core.services.control, "activated", { get: activated });
@@ -538,6 +543,7 @@ describe("runCommand abnormal cases", () => {
         expect(activated).not.toHaveBeenCalled();
         expect(core.serviceModules.rebuilder.$rebuildEverything).not.toHaveBeenCalled();
         expect(core.serviceModules.rebuilder.$fetchLocal).not.toHaveBeenCalled();
+        expect(core.serviceModules.rebuilder.$fetchLocalDBFast).not.toHaveBeenCalled();
         expect(core.services.context.standardIo.writeStderr).toHaveBeenCalledWith(
             expect.stringContaining("requires --force")
         );
@@ -566,15 +572,39 @@ describe("runCommand abnormal cases", () => {
         expect(core.serviceModules.rebuilder.$rebuildEverything).not.toHaveBeenCalled();
     });
 
-    it("rejects fetch in remediation mode even when forced", async () => {
+    it("selects the reconstruction suffix before clearing old progress and starting Fast Fetch", async () => {
+        const core = createCoreMock();
+        const { rebuilder } = core.serviceModules;
+        const options = { ...makeOptions("fetch-fast", []), force: true };
+        await expect(runCommand(options, { ...context, core })).resolves.toBe(true);
+        expect(core.services.setting.applyPartial).toHaveBeenCalledWith(
+            expect.objectContaining({ additionalSuffixOfDatabaseName: "test-app" })
+        );
+        expect(core.services.setting.applyPartial).toHaveBeenCalledBefore(rebuilder.clearFastFetchCheckpoint);
+        expect(rebuilder.clearFastFetchCheckpoint).toHaveBeenCalledBefore(rebuilder.$fetchLocalDBFast);
+        expect(rebuilder.$fetchLocalDBFast).toHaveBeenCalledExactlyOnceWith(true);
+        expect(rebuilder.$fetchLocal).not.toHaveBeenCalled();
+    });
+
+    it("stops before Fast Fetch if discarding previous progress fails", async () => {
+        const core = createCoreMock();
+        const { rebuilder } = core.serviceModules;
+        rebuilder.clearFastFetchCheckpoint.mockRejectedValue(new Error("checkpoint unavailable"));
+        const options = { ...makeOptions("fetch-fast", []), force: true };
+        await expect(runCommand(options, { ...context, core })).resolves.toBe(false);
+        expect(rebuilder.$fetchLocalDBFast).not.toHaveBeenCalled();
+    });
+
+    it.each(["fetch", "fetch-fast"] as const)("rejects %s in remediation mode even when forced", async (command) => {
         const core = createCoreMock();
         core.services.setting.currentSettings().maxMTimeForReflectEvents = 1;
-        const options = makeOptions("fetch", []);
+        const options = makeOptions(command, []);
         options.force = true;
 
         await expect(runCommand(options, { ...context, core })).resolves.toBe(false);
 
         expect(core.serviceModules.rebuilder.$fetchLocal).not.toHaveBeenCalled();
+        expect(core.serviceModules.rebuilder.$fetchLocalDBFast).not.toHaveBeenCalled();
         expect(core.services.context.standardIo.writeStderr).toHaveBeenCalledWith(
             expect.stringContaining("remediation mode")
         );
@@ -709,6 +739,146 @@ describe("runCommand abnormal cases", () => {
 
             expect(replicator.skipStoppedJournalAndResume).not.toHaveBeenCalled();
             expect(replacement.skipStoppedJournalAndResume).not.toHaveBeenCalled();
+        });
+    });
+
+    describe("journal-rescan and journal-reset commands", () => {
+        it.each(["send", "receive"] as const)("rescans %s without resetting history", async (direction) => {
+            const core = createCoreMock();
+            const replicator = createJournalReplicatorMock(undefined);
+            core.services.setting.currentSettings().remoteType = REMOTE_MINIO;
+            core.services.replicator.getActiveReplicator.mockReturnValue(replicator);
+
+            await expect(runCommand(makeOptions("journal-rescan", [direction]), { ...context, core })).resolves.toBe(
+                true
+            );
+
+            expect(replicator.rescanJournal).toHaveBeenCalledWith(
+                core.services.setting.currentSettings(),
+                direction,
+                true
+            );
+            expect(replicator.resetJournalHistory).not.toHaveBeenCalled();
+            expect(core.serviceModules.fileHandler.dbToStorage).not.toHaveBeenCalled();
+            expect(core.serviceModules.storageAccess.writeFileAuto).not.toHaveBeenCalled();
+            expect(core.services.context.standardIo.writeStdout).toHaveBeenCalledWith(
+                `[Command] journal-rescan ${direction}\n`
+            );
+        });
+
+        it.each(["send", "receive", "both"] as const)("resets only %s local history with force", async (scope) => {
+            const core = createCoreMock();
+            const replicator = createJournalReplicatorMock(undefined);
+            core.services.setting.currentSettings().remoteType = REMOTE_MINIO;
+            core.services.replicator.getActiveReplicator.mockReturnValue(replicator);
+
+            await expect(
+                runCommand({ ...makeOptions("journal-reset", [scope]), force: true }, { ...context, core })
+            ).resolves.toBe(true);
+
+            expect(replicator.resetJournalHistory).toHaveBeenCalledWith(core.services.setting.currentSettings(), scope);
+            expect(replicator.rescanJournal).not.toHaveBeenCalled();
+            expect(core.serviceModules.fileHandler.dbToStorage).not.toHaveBeenCalled();
+            expect(core.serviceModules.storageAccess.writeFileAuto).not.toHaveBeenCalled();
+        });
+
+        it.each([
+            { command: "journal-rescan" as const, args: [] },
+            { command: "journal-rescan" as const, args: ["both"] },
+            { command: "journal-rescan" as const, args: ["send", "extra"] },
+            { command: "journal-reset" as const, args: ["all"], force: true },
+            { command: "journal-reset" as const, args: ["both", "extra"], force: true },
+        ])("rejects invalid $command arguments before accessing the replicator", async ({ command, args, force }) => {
+            const core = createCoreMock();
+            const options = { ...makeOptions(command, args), force };
+
+            await expect(runCommand(options, { ...context, core })).resolves.toBe(false);
+
+            expect(core.services.replicator.getActiveReplicator).not.toHaveBeenCalled();
+            expect(core.services.context.standardIo.writeStderr).toHaveBeenCalledWith(
+                expect.stringContaining(`${command} requires one argument`)
+            );
+        });
+
+        it("rejects --force for rescan and requires it for reset", async () => {
+            const core = createCoreMock();
+
+            await expect(
+                runCommand({ ...makeOptions("journal-rescan", ["send"]), force: true }, { ...context, core })
+            ).resolves.toBe(false);
+            await expect(runCommand(makeOptions("journal-reset", ["both"]), { ...context, core })).resolves.toBe(false);
+
+            expect(core.services.replicator.getActiveReplicator).not.toHaveBeenCalled();
+            expect(core.services.context.standardIo.writeStderr).toHaveBeenCalledWith(
+                expect.stringContaining("does not accept --force")
+            );
+            expect(core.services.context.standardIo.writeStderr).toHaveBeenCalledWith(
+                expect.stringContaining("requires --force")
+            );
+        });
+
+        it("refuses non-Object Storage settings before changing Journal history", async () => {
+            const core = createCoreMock();
+            const replicator = createJournalReplicatorMock(undefined);
+            core.services.setting.currentSettings().remoteType = REMOTE_COUCHDB;
+            core.services.replicator.getActiveReplicator.mockReturnValue(replicator);
+
+            await expect(runCommand(makeOptions("journal-rescan", ["receive"]), { ...context, core })).resolves.toBe(
+                false
+            );
+            await expect(
+                runCommand({ ...makeOptions("journal-reset", ["receive"]), force: true }, { ...context, core })
+            ).resolves.toBe(false);
+
+            expect(replicator.rescanJournal).not.toHaveBeenCalled();
+            expect(replicator.resetJournalHistory).not.toHaveBeenCalled();
+            expect(core.services.replicator.getActiveReplicator).not.toHaveBeenCalled();
+        });
+
+        it("refuses an Object Storage replicator without Journal maintenance support", async () => {
+            const core = createCoreMock();
+            core.services.setting.currentSettings().remoteType = REMOTE_MINIO;
+            const nonJournalReplicator = { rescanJournal: vi.fn(), resetJournalHistory: vi.fn() };
+            core.services.replicator.getActiveReplicator.mockReturnValue(nonJournalReplicator);
+
+            await expect(runCommand(makeOptions("journal-rescan", ["receive"]), { ...context, core })).resolves.toBe(
+                false
+            );
+
+            expect(nonJournalReplicator.rescanJournal).not.toHaveBeenCalled();
+            expect(nonJournalReplicator.resetJournalHistory).not.toHaveBeenCalled();
+        });
+
+        it.each(["busy", "stopped", "failed"] as const)("reports an incomplete rescan status: %s", async (status) => {
+            const core = createCoreMock();
+            const replicator = createJournalReplicatorMock(undefined);
+            core.services.setting.currentSettings().remoteType = REMOTE_MINIO;
+            replicator.rescanJournal.mockResolvedValue(status);
+            core.services.replicator.getActiveReplicator.mockReturnValue(replicator);
+
+            await expect(runCommand(makeOptions("journal-rescan", ["send"]), { ...context, core })).resolves.toBe(
+                false
+            );
+
+            expect(core.services.context.standardIo.writeStderr).toHaveBeenCalledWith(
+                `[Error] journal-rescan send did not complete (${status})\n`
+            );
+        });
+
+        it("reports a failed history reset without claiming completion", async () => {
+            const core = createCoreMock();
+            const replicator = createJournalReplicatorMock(undefined);
+            core.services.setting.currentSettings().remoteType = REMOTE_MINIO;
+            replicator.resetJournalHistory.mockResolvedValue("failed");
+            core.services.replicator.getActiveReplicator.mockReturnValue(replicator);
+
+            await expect(
+                runCommand({ ...makeOptions("journal-reset", ["receive"]), force: true }, { ...context, core })
+            ).resolves.toBe(false);
+
+            expect(core.services.context.standardIo.writeStderr).toHaveBeenCalledWith(
+                "[Error] journal-reset receive did not complete (failed)\n"
+            );
         });
     });
 

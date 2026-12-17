@@ -49,6 +49,19 @@ Do not switch to P2P or reset the database as the first response. Check:
 
 If the remote is healthy but one device's local database is not, use [Reset Synchronisation on This Device](recovery.md#reset-synchronisation-on-this-device) only after backing up unsynchronised local files.
 
+## An Object Storage change is missing after synchronisation
+
+An interrupted upload in an earlier version could leave changes on the
+sending device. With that device's original local database, open
+**Maintenance → Syncing → [Rescan local changes and send](settings.md#rescan-local-changes-and-send)**.
+The scan can send changes still held there, including new edits.
+
+If the change reached the bucket but another device missed it, use
+**[Rescan remote Journals and receive](settings.md#rescan-remote-journals-and-receive)**
+on that device. This checks older keys outside the usual one-hour overlap.
+Both actions keep transfer history. Check the affected file contents and
+history on the receiving device before replacing any local copy.
+
 ## Object Storage stops at a Journal receive failure
 
 The receiver stops when a Journal cannot be processed or its records cannot be
@@ -276,7 +289,32 @@ Start with [P2P diagnostic observations, logs, and transfer progress](tips/p2p-d
 
 ## Obsidian or LiveSync remains suspended
 
-Follow [Recovery and flag files](recovery.md). A `redflag.md` emergency stop remains active until it is removed outside Obsidian. Fetch and rebuild flags have different, potentially destructive meanings; do not create them merely to clear a warning.
+If you placed `redflag.md` at the Vault root, Self-hosted LiveSync stops before
+opening its local database. You can read the log and generate a Report during
+this stop. The integrity and usage tools need the database to be open. Follow
+[Inspect a database while ordinary synchronisation stays paused](recovery.md#inspect-a-database-while-ordinary-synchronisation-stays-paused)
+if you need either tool.
+
+If Self-hosted LiveSync reports a **local database mismatch**, the database
+it opened differs from the record in the Vault's plug-in settings. Applying changes could
+associate them with the wrong version of a note. Choose **Close and stay
+paused** to keep the plug-in suspended, or restart Obsidian to check again.
+Before restarting, you can run **Generate full report for opening the issue with debug info**
+from the command palette. Its `recentLog` includes recent verbose entries even when
+verbose display is off. The settings entry reads `Unavailable: closed` after the
+database closes.
+
+If you used **Delete** under **Maintenance** to reset the local database, the
+new database is empty and the saved record still identifies the previous one.
+Restarting Obsidian repeats the same check. Choose **Close and stay paused**
+while you [decide which copy to keep](recovery.md#first-choose-the-authoritative-copy).
+
+If you deliberately copied or restored this plug-in's `data.json`, the record
+can refer to another database. If you recognise the local database you intend
+to keep, back up the Vault first. **Use this local database** saves its identity
+for future checks and restarts Obsidian. If the plug-in could not verify the
+database, the cause may still be unknown. Fetch
+and Rebuild each require a choice of which copy to keep. [Recovery and flag files](recovery.md)
 
 ## Further technical context
 

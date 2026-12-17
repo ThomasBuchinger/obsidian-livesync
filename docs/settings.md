@@ -413,7 +413,16 @@ This option is labeled **Use internal API** in the setup dialogue. Enable this i
 
 Setting key: bucketPrefix
 
-This option is labeled **Folder Prefix** in the setup dialogue. Effectively a directory. Should end with `/`. e.g., `vault-name/`. Leave blank to store data at the root of the bucket.
+The setup dialogue calls this **Folder Prefix**. Leave it blank to use the
+bucket root, or use a separate prefix ending in `/` for each Vault, such as
+`notes/`. Object Storage matches the beginning of a key. For example,
+`notes` also matches keys under `notes-old/`.
+
+When a new or changed connection uses a non-empty prefix without a trailing
+slash, you can add the slash, keep the prefix as typed, or cancel to edit it
+before testing or accepting the settings. An unchanged saved connection keeps
+its prefix. Adding a slash to an existing prefix changes which keys the
+plug-in uses. It does not move the objects already stored in the bucket.
 
 #### Enable forcePathStyle
 
@@ -981,6 +990,8 @@ Warning! This will have a serious impact on performance. And the logs will not b
 
 Emergency controls to suspend synchronisation processes in order to prevent database corruption. If a critical mismatch or sync error occurs, the plug-in may automatically enter a Scram state and suspend operations.
 
+Change either or both switches, then select **Apply** to save the changes. The plug-in asks once whether to restart Obsidian.
+
 #### Suspend file watching
 
 Setting key: suspendFileWatching
@@ -1020,6 +1031,8 @@ After confirmation, resolve every conflict by modification time. This logically 
 ### 6. Reset
 
 #### Back to non-configured
+
+Return to setup on the next start without resetting the local database or removing saved connection details. **Back** asks for confirmation. Continuing discards unsaved changes on all settings pages. Cancelling keeps them for editing.
 
 #### Delete all customisation sync data
 
@@ -1326,6 +1339,26 @@ Disables all synchronisation and restart.
 
 Explicitly resend all locally available chunks to the remote. This is a recovery and maintenance operation; ordinary replication does not pre-send every chunk.
 
+#### Rescan local changes and send
+
+Object Storage only. Use this on the device where a change was made if it may
+have been missed during an earlier upload. The plug-in first receives remote
+changes as usual. If receipt succeeds, it checks local changes from the
+beginning and uploads revisions and Chunks that this device has neither sent
+nor received. This can also send new local changes.
+
+#### Rescan remote Journals and receive
+
+Object Storage only. Use this on a device missing changes that have already
+reached the bucket. The plug-in lists all retained Journals and receives
+unprocessed ones. It sends no local changes and leaves explicitly skipped
+Journals alone.
+
+Both scans keep transfer history and can take time on a large database or
+bucket. If interrupted, the next sync can continue the work. A scan cannot
+restore content that is no longer available or detect a missing object that
+was previously recorded as sent.
+
 #### Skip stopped Journal and resume
 
 Object Storage only. If a stopped Journal is not available, restart replication
@@ -1398,10 +1431,16 @@ Use it only when the Vault, local database, and remote are healthy, and every re
 
 ### 7. Reset
 
+Both reset actions require an open local database. During an emergency stop with `redflag.md`, these actions stay disabled and leave the settings and database intact.
+
 #### Discard existing settings and databases
 
-Reset the Self-hosted LiveSync settings and local database. This is a hazardous operation; make a backup before using it.
+Back up the Vault before using **Discard**. Confirming this action discards unsaved edits, resets the Self-hosted LiveSync settings and local database, and restarts Obsidian immediately. The Vault files and remote database stay in place. On the next start, the plug-in offers setup.
+
+If the plug-in cannot save the initial settings, synchronisation stays paused and the local database remains untouched. If only the database reset fails, the plug-in warns you before restarting. The old local database may still contain data.
 
 #### Delete local database to reset or uninstall Self-hosted LiveSync
 
-The plug-in clears application readiness before resetting the selected local database. Vault scans waiting to use it stop, and existing Vault files stay in place. To start synchronisation again after this reset, restart Obsidian or run the appropriate [recovery procedure](recovery.md).
+**Delete** replaces the local database on this device with an empty one. Synchronisation pauses, and Vault scans waiting for the database stop. Your Vault files, remote data, and saved settings stay in place.
+
+The settings still identify the previous database. If you restart Obsidian with the plug-in enabled, you may see a [local database mismatch warning](troubleshooting.md#obsidian-or-livesync-remains-suspended). Synchronisation stays paused in that case. Before resuming, [decide which copy to keep](recovery.md#first-choose-the-authoritative-copy).

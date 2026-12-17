@@ -74,6 +74,10 @@ describe("CLI parseArgs", () => {
         expect(combined).toContain("--compat-remote-admin-exit-zero");
         expect(combined).toContain("--include-db-like-dirs");
         expect(combined).toContain("journal-skip <journal-key>");
+        expect(combined).toContain("journal-rescan <send|receive>");
+        expect(combined).toContain("journal-reset <send|receive|both>");
+        expect(combined).toContain("fetch-fast");
+        expect(combined).toContain("--delete-remote-deleted");
     });
 
     it.each([false, true])("parses the DB-like directory compatibility option (%s)", (enabled) => {
@@ -127,17 +131,76 @@ describe("CLI parseArgs", () => {
         expect(parsed.commandArgs).toEqual(["7-docs.jsonl.gz"]);
     });
 
-    it.each(["rebuild", "fetch"] as const)("parses %s and its force flag", (command) => {
-        process.argv = ["node", "livesync-cli", "./databasePath", "--force", command];
+    it.each(["send", "receive"] as const)("parses journal-rescan %s", (direction) => {
+        process.argv = ["node", "livesync-cli", "./databasePath", "journal-rescan", direction];
+
         const parsed = parseArgs();
 
-        expect(parsed.command).toBe(command);
-        expect(parsed.force).toBe(true);
-        expect(parsed.commandArgs).toEqual([]);
+        expect(parsed.command).toBe("journal-rescan");
+        expect(parsed.commandArgs).toEqual([direction]);
+        expect(parsed.force).toBe(false);
     });
 
-    it.each(["rebuild", "fetch"] as const)("rejects %s without force before database access", async (command) => {
-        process.argv = ["node", "livesync-cli", "./missing-database", command];
+    it.each(["send", "receive", "both"] as const)("parses journal-reset %s with --force", (direction) => {
+        process.argv = ["node", "livesync-cli", "./databasePath", "journal-reset", direction, "--force"];
+
+        const parsed = parseArgs();
+
+        expect(parsed.command).toBe("journal-reset");
+        expect(parsed.commandArgs).toEqual([direction]);
+        expect(parsed.force).toBe(true);
+    });
+
+    it.each([
+        { command: "journal-rescan", args: ["send"] },
+        { command: "journal-reset", args: ["both", "--force"] },
+    ])("accepts --vault as the runtime scope for $command", ({ command, args }) => {
+        process.argv = ["node", "livesync-cli", "./databasePath", "--vault", "./actual-vault", command, ...args];
+
+        expect(parseArgs()).toMatchObject({ command, vaultPath: "./actual-vault" });
+    });
+
+    it.each([
+        { command: "journal-rescan", args: [] },
+        { command: "journal-rescan", args: ["both"] },
+        { command: "journal-rescan", args: ["send", "extra"] },
+        { command: "journal-rescan", args: ["send", "--unknown"] },
+        { command: "journal-reset", args: [] },
+        { command: "journal-reset", args: ["all", "--force"] },
+        { command: "journal-reset", args: ["both", "extra", "--force"] },
+    ])("rejects invalid journal command arguments for $command", ({ command, args }) => {
+        process.argv = ["node", "livesync-cli", "./databasePath", command, ...args];
+        mockProcessExit();
+
+        expect(() => parseArgs()).toThrowError("__EXIT__:1");
+        expect(standardIo.writeStderr).toHaveBeenCalledWith(
+            expect.stringContaining(`${command} requires one argument`)
+        );
+    });
+
+    it("rejects --force for journal-rescan", () => {
+        process.argv = ["node", "livesync-cli", "./databasePath", "journal-rescan", "send", "--force"];
+        mockProcessExit();
+
+        expect(() => parseArgs()).toThrowError("__EXIT__:1");
+        expect(standardIo.writeStderr).toHaveBeenCalledWith(expect.stringContaining("--force"));
+    });
+
+    it.each([
+        { command: "journal-reset", args: ["both", "--force", "--write-settings"] },
+        { command: "journal-rescan", args: ["send", "--include-db-like-dirs"] },
+        { command: "journal-reset", args: ["send", "--force", "--compat-remote-admin-exit-zero"] },
+        { command: "journal-rescan", args: ["receive", "--interval", "5"] },
+    ])("rejects unsupported flags for $command", ({ command, args }) => {
+        process.argv = ["node", "livesync-cli", "./databasePath", command, ...args];
+        mockProcessExit();
+
+        expect(() => parseArgs()).toThrowError("__EXIT__:1");
+        expect(standardIo.writeStderr).toHaveBeenCalledWith(expect.stringContaining("not available"));
+    });
+
+    it("requires --force for journal-reset before opening the database", async () => {
+        process.argv = ["node", "livesync-cli", "./missing-database", "journal-reset", "both"];
         process.exitCode = undefined;
         const runner = vi.fn(async () => true);
 
@@ -147,6 +210,45 @@ describe("CLI parseArgs", () => {
         expect(process.exitCode).toBe(1);
         expect(standardIo.writeStderr).toHaveBeenCalledWith(expect.stringContaining("requires --force"));
         expect(standardIo.writeStderr).not.toHaveBeenCalledWith(expect.stringContaining("Database directory"));
+    });
+
+    it.each(["rebuild", "fetch", "fetch-fast"] as const)("parses %s and its force flag", (command) => {
+        process.argv = ["node", "livesync-cli", "./databasePath", "--force", command];
+        const parsed = parseArgs();
+
+        expect(parsed.command).toBe(command);
+        expect(parsed.force).toBe(true);
+        expect(parsed.commandArgs).toEqual([]);
+    });
+
+    it.each(["rebuild", "fetch", "fetch-fast"] as const)(
+        "requires --force before opening the DB for %s",
+        async (command) => {
+            process.argv = ["node", "livesync-cli", "./missing-database", command];
+            process.exitCode = undefined;
+            const runner = vi.fn(async () => true);
+
+            await expect(runCliMain(standardIo, runner as any)).resolves.toBeUndefined();
+
+            expect(runner).not.toHaveBeenCalled();
+            expect(process.exitCode).toBe(1);
+            expect(standardIo.writeStderr).toHaveBeenCalledWith(expect.stringContaining("requires --force"));
+            expect(standardIo.writeStderr).not.toHaveBeenCalledWith(expect.stringContaining("Database directory"));
+        }
+    );
+
+    it("only opts into remote deletions on explicit request", () => {
+        process.argv = ["node", "livesync-cli", "./databasePath", "fetch-fast", "--force"];
+        expect(parseArgs().deleteRemoteDeleted).toBe(false);
+        process.argv.push("--delete-remote-deleted");
+        expect(parseArgs()).toMatchObject({ command: "fetch-fast", deleteRemoteDeleted: true, commandArgs: [] });
+    });
+
+    it.each(["fetch", "rebuild", "sync", "daemon"])("rejects --delete-remote-deleted with %s", (command) => {
+        process.argv = ["node", "livesync-cli", "./databasePath", command, "--force", "--delete-remote-deleted"];
+        mockProcessExit();
+        expect(() => parseArgs()).toThrowError("__EXIT__:1");
+        expect(standardIo.writeStderr).toHaveBeenCalledWith(expect.stringContaining("fetch-fast"));
     });
 
     it("parses remote-add command", () => {
