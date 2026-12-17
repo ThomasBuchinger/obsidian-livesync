@@ -2,6 +2,7 @@ import http from "node:http";
 import type { RestApiOptions } from "./restApiOptions";
 import type { StatusProjection } from "./statusProjection";
 import type { S3RequestHandler } from "./s3/s3Adapter";
+import type { McpRequestHandler } from "./mcp/mcpAdapter";
 import { renderHomePage } from "./homePage";
 
 /**
@@ -22,6 +23,8 @@ export interface HostPorts {
     fileCount(): Promise<number | null>;
     /** The S3 surface, or undefined when the host does not serve S3. */
     s3?: S3Surface;
+    /** The MCP surface handler, serving the reserved path /mcp. The surface is always on. */
+    mcp: McpRequestHandler;
 }
 
 export interface RestApiHost {
@@ -29,7 +32,7 @@ export interface RestApiHost {
     stop(): Promise<void>;
 }
 
-const RESTAPI_RESERVED_PATHS = ["/", "/healthz", "/_status"] as const;
+const RESTAPI_RESERVED_PATHS = ["/", "/healthz", "/_status", "/mcp"] as const;
 const RESTAPI_STOP_DRAIN_MS = 5000;
 
 function json(response: http.ServerResponse, status: number, payload: unknown): void {
@@ -61,10 +64,25 @@ export function createRestApiHost(options: RestApiOptions, ports: HostPorts): Re
         const rawPath = queryIndex === -1 ? rawTarget : rawTarget.slice(0, queryIndex);
 
         // Reserved paths are matched before bucket interpretation, except when
-        // the first path segment equals the configured bucket name.
+        // the first path segment equals the configured bucket name. The
+        // accepted limitation: a bucket literally named 'mcp' would swallow
+        // the MCP path; no special-casing is added for it.
         const isReserved =
             RESTAPI_RESERVED_PATHS.some((reserved) => reserved === rawPath) && firstPathSegment(rawPath) !== ports.s3?.bucket;
         if (isReserved) {
+            if (rawPath === "/mcp") {
+                // The MCP surface serves the reserved path. Every method is
+                // delegated to the MCP handler, which serves POST and refuses
+                // the other methods itself with 405.
+                void ports.mcp.handle(request, response).catch((error) => {
+                    ports.log("The MCP handler failed while serving a request.", error);
+                    if (!response.headersSent) {
+                        response.statusCode = 500;
+                    }
+                    response.end();
+                });
+                return;
+            }
             if (method !== "GET") {
                 response.setHeader("allow", "GET");
                 json(response, 405, { error: `${method} is not supported on ${rawPath}` });

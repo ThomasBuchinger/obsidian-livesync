@@ -1,4 +1,4 @@
-import { REMOTE_RESOURCE_KINDS, NO_INTERACTION, type ReplicationOutcome } from "@vrtmrz/livesync-commonlib/replication";
+import { REMOTE_RESOURCE_KINDS, NO_INTERACTION, FILE_REFLECTION_POLICY, type ReplicationOutcome } from "@vrtmrz/livesync-commonlib/replication";
 import type { LiveSyncAbstractReplicator } from "@vrtmrz/livesync-commonlib/compat/replication/LiveSyncAbstractReplicator";
 import { getPathFromUXFileInfo } from "@vrtmrz/livesync-commonlib/compat/common/typeUtils";
 import { stripAllPrefixes } from "@vrtmrz/livesync-commonlib/compat/string_and_binary/path";
@@ -16,12 +16,11 @@ import {
     type LOG_LEVEL,
 } from "octagonal-wheels/common/logger";
 import { NodeServiceContext, NodeServiceHub } from "@/apps/cli/services/NodeServiceHub";
-import { configureNodeLocalStorage } from "@/apps/cli/services/NodeLocalStorage";
 import { LiveSyncBaseCore, type StartupDatabaseOptions } from "@/LiveSyncBaseCore";
 import type { InjectableSettingService } from "@vrtmrz/livesync-commonlib/compat/services/implements/injectable/InjectableSettingService";
 import { initialiseServiceModulesCLI } from "@/apps/cli/serviceModules/CLIServiceModules";
 import type { ObsidianLiveSyncSettings } from "@vrtmrz/livesync-commonlib/compat/common/types";
-import { withOwnedRemoteResource } from "@/common/ownedRemoteResource";
+import { withOwnedRemoteResource } from "@/common/core/replication/ownedRemoteResource";
 import { writeStderrLine } from "@/apps/cli/cliOutput";
 import { createRestApiHost, type S3Surface } from "./restApiHost";
 import { isConfigurationFailure, parseRestApiOptions, type RestApiOptions } from "./restApiOptions";
@@ -29,6 +28,8 @@ import { createCoreGatewayPort, deriveExpectedBucket } from "./s3/corePort";
 import { createGateway } from "./s3/gateway";
 import { INTERNAL_DOCUMENT_PREFIXES } from "./s3/gatewayPolicy";
 import { createS3Adapter } from "./s3/s3Adapter";
+import { createMcpAdapter } from "./mcp/mcpAdapter";
+import { createMcpPathPermissions } from "./mcp/mcpPolicy";
 import { initialiseSettingsIfMissing, isSettingsBootstrapCompleted, type SettingsBootstrapPort, type SettingsBootstrapOutcome } from "./settingsBootstrap";
 import { runStartupChecks, isStartupFailure } from "./startupChecks";
 import { resetLocalState, type LocalStateResetPort } from "./localStateReset";
@@ -40,7 +41,6 @@ import { buildStatusProjection, type StatusPort } from "./statusProjection";
 import { overrideRestApiApplicationIdentity } from "./applicationIdentity";
 
 const RESTAPI_SETTINGS_FILE = ".livesync/settings.json";
-const RESTAPI_RUNTIME_DIRECTORY = ".livesync/runtime";
 
 type RestApiCore = LiveSyncBaseCore<NodeServiceContext, never>;
 
@@ -127,10 +127,9 @@ async function removeLocalStatePath(pathToRemove: string): Promise<boolean> {
 }
 
 async function bootRestApiCore(standardIo: StandardIo, options: RestApiOptions, databasePath: string, settingsPath: string): Promise<RestApiCore | string> {
-    // The local state reset has already discarded the previous runtime state;
-    // configure the in-memory localStorage after it, so that no stale runtime
-    // state can be served from memory.
-    configureNodeLocalStorage(path.join(databasePath, RESTAPI_RUNTIME_DIRECTORY, "local-storage.json"));
+    // The local state reset has already discarded the previous runtime state.
+    // The service hub injects the device storage afresh from the database
+    // directory, so no stale runtime state can be served from memory.
     const context = new NodeServiceContext(databasePath, standardIo);
     const serviceHubInstance = new NodeServiceHub<NodeServiceContext>(databasePath, context);
     overrideRestApiApplicationIdentity(serviceHubInstance);
@@ -141,7 +140,7 @@ async function bootRestApiCore(standardIo: StandardIo, options: RestApiOptions, 
     }, true);
     serviceHubInstance.replication.processSynchroniseResult.addHandler(async () => {
         writeStderrLine(standardIo, `[Info] Replication result received, but not processed automatically by restapi.`);
-        return await Promise.resolve(true);
+        return FILE_REFLECTION_POLICY;
     }, -100);
 
     const settingService = serviceHubInstance.setting as InjectableSettingService<NodeServiceContext>;
@@ -159,7 +158,7 @@ async function bootRestApiCore(standardIo: StandardIo, options: RestApiOptions, 
     });
 
     settingService.setDeviceAndVaultName(options.deviceName);
-    settingService.saveDeviceAndVaultName();
+    await settingService.saveDeviceAndVaultName();
 
     const core = new LiveSyncBaseCore(
         serviceHubInstance,
@@ -474,6 +473,19 @@ export async function mainRestApi(standardIo: StandardIo): Promise<void> {
 
     const statusPort = createRestApiStatusPort(standardIo, restapiCore, observedReplication);
 
+    // The gateway over the core port, shared by both wire surfaces. It is
+    // created whatever the remote kind: the MCP surface has no bucket concept
+    // and is served for every remote kind, while the S3 surface exists only
+    // for remote kinds which carry a bucket identifier.
+    const gatewayLog = (message: string, error?: unknown) => {
+        if (error === undefined) {
+            writeStderrLine(standardIo, `[Gateway] ${redact(message)}`);
+        } else {
+            writeStderrLine(standardIo, `[Gateway] ${redact(message)}`, error);
+        }
+    };
+    const gateway = createGateway(createCoreGatewayPort({ core: restapiCore, nodeId: options.nodeId, log: gatewayLog }));
+
     // The S3 surface is served only when the active remote configuration
     // carries a bucket identifier; remote kinds without one (P2P, direct file
     // access) are refused at start-up, and the host then answers plain errors
@@ -490,11 +502,10 @@ export async function mainRestApi(standardIo: StandardIo): Promise<void> {
                 writeStderrLine(standardIo, `[S3] ${redact(message)}`, error);
             }
         };
-        const gatewayPort = createCoreGatewayPort({ core: restapiCore, nodeId: options.nodeId, log: s3Log });
         s3Surface = {
             bucket: expectedBucket,
             handler: createS3Adapter({
-                gateway: createGateway(gatewayPort),
+                gateway,
                 bucket: expectedBucket,
                 username: options.username,
                 password: options.password,
@@ -504,6 +515,34 @@ export async function mainRestApi(standardIo: StandardIo): Promise<void> {
         };
         writeStderrLine(standardIo, `[S3] Serving the S3 file API for bucket '${expectedBucket}'.`);
     }
+
+    // The MCP surface is always on: the frontend password is required at boot,
+    // so there is no missing-token state and no enable flag, and the surface
+    // has no bucket concept, so it is served for every remote kind, including
+    // the ones which cannot serve S3.
+    const mcpPermissions = createMcpPathPermissions(options.mcpWhitelistRead, options.mcpWhitelistWrite);
+    const mcpLog = (message: string, error?: unknown) => {
+        if (error === undefined) {
+            writeStderrLine(standardIo, `[MCP] ${redact(message)}`);
+        } else {
+            writeStderrLine(standardIo, `[MCP] ${redact(message)}`, error);
+        }
+    };
+    if (mcpPermissions.unrestricted) {
+        writeStderrLine(standardIo, `[MCP] Serving the MCP surface at /mcp; the path whitelists are unset, so access is unrestricted.`);
+    } else {
+        writeStderrLine(
+            standardIo,
+            `[MCP] Serving the MCP surface at /mcp; readable entries: ${mcpPermissions.readEntries.join("; ") || "(none)"}; writable entries: ${mcpPermissions.writeEntries.join("; ") || "(none)"}.`
+        );
+    }
+    const mcpSurface = createMcpAdapter({
+        gateway,
+        permissions: mcpPermissions,
+        password: options.password,
+        maxBodySize: options.maxBodySize,
+        log: mcpLog,
+    });
 
     const host = createRestApiHost(options, {
         log: (message, error) => {
@@ -532,6 +571,7 @@ export async function mainRestApi(standardIo: StandardIo): Promise<void> {
             }
         },
         s3: s3Surface,
+        mcp: mcpSurface,
     });
 
     const shutdown = async (signal: string) => {

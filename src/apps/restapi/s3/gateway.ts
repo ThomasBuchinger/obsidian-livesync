@@ -6,6 +6,8 @@ import {
     formatETag,
     mapKeyToVaultPath,
     mapReplicationOutcome,
+    normalizeSearchMaxMatches,
+    scanContentForQuery,
     type CoreGatewayPort,
     type DeleteOutput,
     type DocumentMeta,
@@ -17,12 +19,18 @@ import {
     type Listing,
     type PutOptions,
     type PutOutput,
+    type SearchMatch,
+    type SearchOutput,
+    type SearchParams,
     type VaultKey,
 } from "./gatewayPolicy";
 
 /**
- * The gateway's five admitted operations. Both wire surfaces — the S3 protocol
- * adapter and the MCP tools — call the gateway and nothing else.
+ * The gateway's six admitted operations. Both wire surfaces — the S3 protocol
+ * adapter and the MCP tools — call the gateway and nothing else. The sixth
+ * operation, `searchContent`, amends PRD 002's five; the amendment and its
+ * rejected alternatives are recorded in the content-search decision record
+ * (docs/adr/2026_12_mcp_content_search_gateway_operation.md).
  *
  * The requested bucket is carried as the first parameter of every operation:
  * bucket validation is gateway policy, so the adapter passes the bucket and the
@@ -36,6 +44,7 @@ export interface Gateway {
     headObject(bucket: string | undefined, key: VaultKey): Promise<GatewayResult<FileMetadata>>;
     deleteObject(bucket: string | undefined, key: VaultKey): Promise<GatewayResult<DeleteOutput>>;
     listObjects(bucket: string | undefined, params: ListParams): Promise<GatewayResult<Listing>>;
+    searchContent(bucket: string | undefined, params: SearchParams): Promise<GatewayResult<SearchOutput>>;
 }
 
 /** A task queue which runs one task at a time, in submission order. */
@@ -57,16 +66,19 @@ type BucketCheck = { readonly ok: true } | { readonly ok: false; readonly detail
 
 /**
  * Validate the requested bucket against the bucket identifier derived from the
- * active remote configuration. A remote kind which carries no bucket identifier
- * serves no S3 surface; a surface without a bucket (the MCP projection) proceeds
- * without a bucket check.
+ * active remote configuration. A caller without a bucket concept — the MCP
+ * surface — passes undefined and is never bucket-checked, so the surface is
+ * served for every remote kind. A remote kind which carries no bucket
+ * identifier serves no S3 surface; any concrete bucket must equal the derived
+ * identifier.
  */
 function checkBucket(port: CoreGatewayPort, requestedBucket: string | undefined): BucketCheck {
+    if (requestedBucket === undefined) {
+        return { ok: true };
+    }
     const expectedBucket = port.expectedBucket();
     if (expectedBucket === undefined) {
-        return requestedBucket === undefined
-            ? { ok: true }
-            : { ok: false, detail: "The active remote configuration carries no bucket identifier, so no S3 bucket is served." };
+        return { ok: false, detail: "The active remote configuration carries no bucket identifier, so no S3 bucket is served." };
     }
     if (requestedBucket !== expectedBucket) {
         return { ok: false, detail: "The requested bucket does not match the configured bucket." };
@@ -310,6 +322,41 @@ async function listObjectsImpl(port: CoreGatewayPort, bucket: string | undefined
 }
 
 /**
+ * One refresh per search, not per note: the single synchronisation brings the
+ * local documents current, then the scan runs inside the device over the
+ * existing port members. The scan is extension-agnostic — every non-tombstoned
+ * document's content is scanned, binaries included — and the raw matches are
+ * filtered downstream by the MCP surface. A document whose content cannot be
+ * read is skipped by the scan; an unexpected scan failure is an internal error.
+ */
+async function searchContentImpl(port: CoreGatewayPort, bucket: string | undefined, params: SearchParams): Promise<GatewayResult<SearchOutput>> {
+    const bucketCheck = checkBucket(port, bucket);
+    if (!bucketCheck.ok) return { ok: false, reason: "bucket-mismatch", detail: bucketCheck.detail };
+
+    const refreshed = await refresh(port);
+    if (!refreshed.ok) return { ok: false, reason: refreshed.reason, detail: refreshed.detail, sync: refreshed.sync };
+
+    const maxMatches = normalizeSearchMaxMatches(params.maxMatches);
+    const caseSensitive = params.caseSensitive === true;
+    const matches: SearchMatch[] = [];
+    try {
+        const documents = await port.listDocuments();
+        for (const document of documents) {
+            if (matches.length >= maxMatches) break;
+            const content = await port.fetchContent(document.path);
+            if (content === undefined) continue;
+            for (const lineMatch of scanContentForQuery(content, params.query, caseSensitive)) {
+                matches.push({ path: document.path, line: lineMatch.line, text: lineMatch.text });
+                if (matches.length >= maxMatches) break;
+            }
+        }
+    } catch (error) {
+        return { ok: false, reason: "internal-error", detail: `The content scan failed: ${String(error)}`, sync: refreshed.sync };
+    }
+    return { ok: true, value: { matches }, sync: refreshed.sync };
+}
+
+/**
  * Compose the gateway over the narrow core port. Every operation is serialised
  * through one global queue, so concurrent requests cannot interleave half-steps
  * within the device.
@@ -322,5 +369,6 @@ export function createGateway(port: CoreGatewayPort): Gateway {
         headObject: (bucket, key) => serialise(() => headObjectImpl(port, bucket, key)),
         deleteObject: (bucket, key) => serialise(() => deleteObjectImpl(port, bucket, key)),
         listObjects: (bucket, params) => serialise(() => listObjectsImpl(port, bucket, params)),
+        searchContent: (bucket, params) => serialise(() => searchContentImpl(port, bucket, params)),
     };
 }

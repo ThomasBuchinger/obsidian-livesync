@@ -429,4 +429,45 @@ describe("parseRestApiOptions", () => {
         );
         expect(isConfigurationFailure(fromEnvironment)).toBe(true);
     });
+
+    it("leaves the MCP whitelists unset by default", () => {
+        const result = parseRestApiOptions([], environmentFrom(BASE_ENVIRONMENT));
+        expect(isConfigurationFailure(result)).toBe(false);
+        if (!isConfigurationFailure(result)) {
+            expect(result.mcpWhitelistRead).toBeUndefined();
+            expect(result.mcpWhitelistWrite).toBeUndefined();
+        }
+    });
+
+    it("carries the MCP whitelists from the environment as raw strings", () => {
+        const result = parseRestApiOptions(
+            [],
+            environmentFrom({ ...BASE_ENVIRONMENT, mcpWhitelistRead: "example;notes", mcpWhitelistWrite: "inbox" })
+        );
+        expect(isConfigurationFailure(result)).toBe(false);
+        if (!isConfigurationFailure(result)) {
+            // The options contract carries the raw environment strings; the
+            // parsing and matching are MCP-surface policy.
+            expect(result.mcpWhitelistRead).toBe("example;notes");
+            expect(result.mcpWhitelistWrite).toBe("inbox");
+        }
+    });
+
+    it("treats a blank MCP whitelist variable as unset", () => {
+        const result = parseRestApiOptions([], environmentFrom({ ...BASE_ENVIRONMENT, mcpWhitelistRead: "   " }));
+        expect(isConfigurationFailure(result)).toBe(false);
+        if (!isConfigurationFailure(result)) {
+            expect(result.mcpWhitelistRead).toBeUndefined();
+        }
+    });
+
+    it("refuses whitelist flag forms, because the whitelists are environment-only", () => {
+        for (const form of ["--mcp-whitelist-read=example", "--mcp-whitelist-write=inbox"]) {
+            const result = parseRestApiOptions([form], environmentFrom(BASE_ENVIRONMENT));
+            expect(isConfigurationFailure(result), `the form '${form}' should be refused`).toBe(true);
+            if (isConfigurationFailure(result)) {
+                expect(result.message).toContain("Unknown argument");
+            }
+        }
+    });
 });

@@ -24,6 +24,15 @@ export interface RestApiOptions {
     readonly password: string;
     /** The request body cap of the S3 file API, in bytes. */
     readonly maxBodySize: number;
+    /**
+     * The raw MCP read-whitelist variable: a semi-colon separated list of
+     * Vault-relative path entries, or undefined when unset. Parsing and
+     * matching are MCP-surface policy (mcpPolicy); the options contract only
+     * carries the environment strings. Environment-only, with no flag form.
+     */
+    readonly mcpWhitelistRead: string | undefined;
+    /** The raw MCP write-whitelist variable, in the same format; implicitly grants read. */
+    readonly mcpWhitelistWrite: string | undefined;
 }
 
 export interface ConfigurationFailure {
@@ -64,6 +73,8 @@ export const RESTAPI_ENVIRONMENT_VARIABLES = {
     username: "LIVESYNC_RESTAPI_USERNAME",
     password: "LIVESYNC_RESTAPI_PASSWORD",
     maxBodySize: "LIVESYNC_RESTAPI_MAX_BODY_SIZE",
+    mcpWhitelistRead: "LIVESYNC_RESTAPI_MCP_WHITELIST_READ",
+    mcpWhitelistWrite: "LIVESYNC_RESTAPI_MCP_WHITELIST_WRITE",
 } as const;
 
 export const RESTAPI_FLAG_NAMES = {
@@ -279,5 +290,9 @@ export function parseRestApiOptions(
         username,
         password,
         maxBodySize,
+        // The MCP whitelists are environment-only: no flag form exists, so a
+        // flag attempt fails with the unknown-argument error.
+        mcpWhitelistRead: providedValue(environmentValue("mcpWhitelistRead", environment)),
+        mcpWhitelistWrite: providedValue(environmentValue("mcpWhitelistWrite", environment)),
     };
 }

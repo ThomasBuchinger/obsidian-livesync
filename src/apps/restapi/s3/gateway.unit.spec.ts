@@ -91,6 +91,15 @@ describe("createGateway: bucket policy", () => {
         okValue(await gateway.getObject(undefined, "a.md"));
     });
 
+    it("never bucket-checks a surface without a bucket concept, even when a bucket is configured", async () => {
+        // The MCP surface passes undefined for every call and is served for
+        // every remote kind, including the ones which carry a bucket.
+        const port = createFakePort({ expectedBucket: vi.fn(() => BUCKET) });
+        const gateway = createGateway(port);
+        okValue(await gateway.getObject(undefined, "a.md"));
+        okValue(await gateway.searchContent(undefined, { query: "needle", maxMatches: 10 }));
+    });
+
     it("rejects any bucket when no bucket is configured", async () => {
         const gateway = createGateway(createFakePort({ expectedBucket: vi.fn(() => undefined) }));
         const result = await gateway.listObjects("some-bucket", {});
@@ -386,6 +395,150 @@ describe("createGateway: ListObjectsV2", () => {
             expect(result.reason).toBe("replication-failed");
             expect(result.sync).toEqual(outcome);
         }
+    });
+});
+
+describe("createGateway: searchContent", () => {
+    const SEARCH = { query: "needle", maxMatches: 200 };
+
+    function documentsWith(contents: [string, string][], overrides: Partial<CoreGatewayPort> = {}): CoreGatewayPort {
+        return createFakePort({
+            listDocuments: vi.fn(async (): Promise<ListingDocument[]> => contents.map(([path]) => ({ path, revision: "1-rev", size: 0, mtime: 0 }))),
+            fetchContent: vi.fn(async (vaultPath: string) => {
+                const found = contents.find(([path]) => path === vaultPath);
+                return found === undefined ? undefined : Buffer.from(found[1], "utf-8");
+            }),
+            ...overrides,
+        });
+    }
+
+    it("refreshes once per search and scans the documents' content in scan order", async () => {
+        const port = documentsWith([
+            ["a.md", "first line\nthe needle is here\n"],
+            ["b.md", "nothing to see\nthe NEEDLE is also here\n"],
+        ]);
+        const gateway = createGateway(port);
+        const value = okValue(await gateway.searchContent(undefined, SEARCH));
+        expect(port.sync).toHaveBeenCalledTimes(1);
+        expect(value.matches).toEqual([
+            { path: "a.md", line: 2, text: "the needle is here" },
+            { path: "b.md", line: 2, text: "the NEEDLE is also here" },
+        ]);
+    });
+
+    it("is case-insensitive by default and honours the caseSensitive flag", async () => {
+        const port = documentsWith([["a.md", "Needle here\nNEEDLE there\nneedle again\n"]]);
+        const gateway = createGateway(port);
+        const insensitive = okValue(await gateway.searchContent(undefined, SEARCH));
+        expect(insensitive.matches.map((match) => match.line)).toEqual([1, 2, 3]);
+
+        const sensitive = okValue(await gateway.searchContent(undefined, { ...SEARCH, caseSensitive: true }));
+        expect(sensitive.matches.map((match) => match.line)).toEqual([3]);
+    });
+
+    it("stops scanning when the caller-supplied maxMatches bound is reached", async () => {
+        const fetchContent = vi.fn(async (vaultPath: string) => Buffer.from(`needle in ${vaultPath}\n`, "utf-8"));
+        const port = createFakePort({
+            listDocuments: vi.fn(async (): Promise<ListingDocument[]> => [
+                { path: "a.md", revision: "1-a", size: 0, mtime: 0 },
+                { path: "b.md", revision: "1-b", size: 0, mtime: 0 },
+                { path: "c.md", revision: "1-c", size: 0, mtime: 0 },
+            ]),
+            fetchContent,
+        });
+        const gateway = createGateway(port);
+        const value = okValue(await gateway.searchContent(undefined, { query: "needle", maxMatches: 2 }));
+        expect(value.matches.map((match) => match.path)).toEqual(["a.md", "b.md"]);
+        // The scan stopped at the bound: the third document was never read.
+        expect(fetchContent).toHaveBeenCalledTimes(2);
+    });
+
+    it("scans binary content and returns the raw matches", async () => {
+        const binary = Buffer.from([0x00, 0x01, 0x02, ...Buffer.from("needle\n", "utf-8")]);
+        const port = createFakePort({
+            listDocuments: vi.fn(async (): Promise<ListingDocument[]> => [{ path: "image.png", revision: "1-rev", size: 0, mtime: 0 }]),
+            fetchContent: vi.fn(async () => binary),
+        });
+        const gateway = createGateway(port);
+        const value = okValue(await gateway.searchContent(undefined, SEARCH));
+        // The gateway stays extension-agnostic: the binary match is returned raw.
+        expect(value.matches).toHaveLength(1);
+        expect(value.matches[0]?.path).toBe("image.png");
+    });
+
+    it("skips a document whose content cannot be read", async () => {
+        const port = createFakePort({
+            listDocuments: vi.fn(async (): Promise<ListingDocument[]> => [
+                { path: "broken.md", revision: "1-broken", size: 0, mtime: 0 },
+                { path: "fine.md", revision: "1-fine", size: 0, mtime: 0 },
+            ]),
+            fetchContent: vi.fn(async (vaultPath: string) => (vaultPath === "fine.md" ? Buffer.from("needle\n", "utf-8") : undefined)),
+        });
+        const gateway = createGateway(port);
+        const value = okValue(await gateway.searchContent(undefined, SEARCH));
+        expect(value.matches).toEqual([{ path: "fine.md", line: 1, text: "needle" }]);
+    });
+
+    it("answers the unchanged failure mapping when the search's synchronisation does not complete", async () => {
+        for (const outcome of [CANCELLED, FAILED, FAILED_NODE_LOCKED]) {
+            const port = createFakePort({ sync: vi.fn(async () => outcome) });
+            const gateway = createGateway(port);
+            const result = await gateway.searchContent(undefined, SEARCH);
+            expect(result.ok).toBe(false);
+            if (!result.ok) {
+                expect(result.reason).toBe(outcome === FAILED_NODE_LOCKED ? "device-not-accepted" : "replication-failed");
+            }
+            expect(port.listDocuments).not.toHaveBeenCalled();
+        }
+    });
+
+    it("answers internal-error when the scan throws", async () => {
+        const port = createFakePort({
+            listDocuments: vi.fn(async (): Promise<ListingDocument[]> => {
+                throw new Error("the document store is unreadable");
+            }),
+        });
+        const gateway = createGateway(port);
+        const result = await gateway.searchContent(undefined, SEARCH);
+        expect(result.ok).toBe(false);
+        if (!result.ok) {
+            expect(result.reason).toBe("internal-error");
+            expect(result.detail).toContain("the document store is unreadable");
+            expect(result.sync).toEqual(COMPLETED);
+        }
+    });
+
+    it("applies the bucket check before any synchronisation, like every other operation", async () => {
+        const port = createFakePort();
+        const gateway = createGateway(port);
+        const result = await gateway.searchContent("other-bucket", SEARCH);
+        expect(result.ok).toBe(false);
+        if (!result.ok) expect(result.reason).toBe("bucket-mismatch");
+        expect(port.sync).not.toHaveBeenCalled();
+    });
+
+    it("runs inside the gateway's serial queue, so a search cannot interleave with a write", async () => {
+        let active = 0;
+        let maxActive = 0;
+        const port = documentsWith([["a.md", "needle\n"]], {
+            sync: vi.fn(async (): Promise<ReplicationOutcome> => {
+                active++;
+                maxActive = Math.max(maxActive, active);
+                await new Promise((resolve) => setTimeout(resolve, 5));
+                active--;
+                return COMPLETED;
+            }),
+        });
+        const gateway = createGateway(port);
+        const results = await Promise.all([
+            gateway.searchContent(undefined, SEARCH),
+            gateway.getObject(undefined, "a.md"),
+            gateway.putObject(undefined, "b.md", BODY),
+        ]);
+        for (const result of results) {
+            expect(result.ok).toBe(true);
+        }
+        expect(maxActive).toBe(1);
     });
 });
 

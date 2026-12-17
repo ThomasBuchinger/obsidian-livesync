@@ -110,6 +110,31 @@ export interface ListingDocument {
 }
 
 /**
+ * The parameters of the content search. The query is a literal substring —
+ * regular expressions are not admitted — and the search is case-insensitive
+ * unless `caseSensitive` is set. `maxMatches` is the caller-supplied total
+ * bound, exactly like `ListParams.maxKeys`: the scan stops when it is reached,
+ * and there is no hidden server-side ceiling.
+ */
+export interface SearchParams {
+    readonly query: string;
+    readonly caseSensitive?: boolean;
+    readonly maxMatches: number;
+}
+
+/** One raw content-search match: the document's Vault path, the 1-based line number, and the matched line. */
+export interface SearchMatch {
+    readonly path: string;
+    readonly line: number;
+    readonly text: string;
+}
+
+/** The raw matches of a content search, in scan order, truncated at the caller's bound. */
+export interface SearchOutput {
+    readonly matches: readonly SearchMatch[];
+}
+
+/**
  * The narrow port over the core. In prose, the port lets the gateway: request
  * a one-shot synchronisation; read and write content through the document
  * model (metadata-document-aware); query the conflict state of a path;
@@ -388,4 +413,41 @@ export function decodeContinuationToken(token: string): string | undefined {
     } catch {
         return undefined;
     }
+}
+
+/** Normalise the caller-supplied search bound: a non-negative whole number. */
+export function normalizeSearchMaxMatches(maxMatches: number): number {
+    if (!Number.isFinite(maxMatches)) return 0;
+    return Math.max(0, Math.trunc(maxMatches));
+}
+
+/** One matching line of a scanned document: the 1-based line number and the matched line. */
+export interface ContentLineMatch {
+    readonly line: number;
+    readonly text: string;
+}
+
+/**
+ * Scan one document's content for the literal query and answer the matching
+ * lines: at most one match per line, with the 1-based line number and the
+ * matched line itself. The match is case-insensitive unless `caseSensitive`
+ * is set. The scan is extension-agnostic — binary content is decoded as
+ * UTF-8 and scanned like any other content — and the gateway returns raw
+ * matches; the text-extension filtering is MCP-surface policy applied
+ * downstream. An empty query matches nothing. A single trailing carriage
+ * return of a CRLF line is not part of the matched line.
+ */
+export function scanContentForQuery(content: Buffer, query: string, caseSensitive: boolean): readonly ContentLineMatch[] {
+    if (query === "") return [];
+    const lines = content.toString("utf-8").split("\n");
+    const needle = caseSensitive ? query : query.toLowerCase();
+    const matches: { line: number; text: string }[] = [];
+    for (let index = 0; index < lines.length; index++) {
+        const line = lines[index].endsWith("\r") ? lines[index].slice(0, -1) : lines[index];
+        const haystack = caseSensitive ? line : line.toLowerCase();
+        if (haystack.includes(needle)) {
+            matches.push({ line: index + 1, text: line });
+        }
+    }
+    return matches;
 }
