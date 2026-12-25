@@ -105,7 +105,7 @@ jobs:
                   fi
                   MAJOR_MINOR=$(echo "${VERSION}" | cut -d. -f1,2)
                   SHORT_SHA=$(git rev-parse --short HEAD)
-                  IMAGE="ghcr.io/${{ github.repository_owner }}/livesync-restapi"
+                  IMAGE="ghcr.io/thomasbuchinger/livesync-restapi"
 
                   # Build tag list based on the event and git ref
                   TAGS=""
