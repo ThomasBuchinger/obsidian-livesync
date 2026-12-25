@@ -1,0 +1,16 @@
+# The local database directory of the restapi. The remote is the source of
+# truth and restapi can discard and rebuild this cache, so an emptyDir volume
+# is also a valid choice; the PersistentVolumeClaim only avoids re-downloading
+# the whole Vault after a pod restart.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: livesync-restapi-data
+  labels:
+    app: livesync-restapi
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 5Gi

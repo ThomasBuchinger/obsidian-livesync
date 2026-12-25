@@ -1,0 +1,96 @@
+# Self-hosted LiveSync restapi — Kubernetes Deployment.
+#
+# The restapi hosts the LiveSync core as an autonomous synchronising device:
+# it imports the set-up URI, completes the first unattended synchronisation,
+# and then serves the home page, the S3-compatible file API, and the MCP
+# surface from one HTTP port.
+#
+# Apply the Secret first (see secret.example.yaml), then the PVC and this
+# Deployment, then the Service:
+#
+#   kubectl apply -f secret.yaml
+#   kubectl apply -f pvc.yaml
+#   kubectl apply -f deployment.yaml
+#   kubectl apply -f service.yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: livesync-restapi
+  labels:
+    app: livesync-restapi
+spec:
+  # The local database is a single-writer leveldb directory: keep exactly one
+  # replica, and replace the pod instead of running two side by side.
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: livesync-restapi
+  template:
+    metadata:
+      labels:
+        app: livesync-restapi
+    spec:
+      containers:
+        - name: restapi
+          # Published by the restapi-docker workflow:
+          # ghcr.io/<owner>/livesync-restapi
+          image: ghcr.io/vrtmrz/obsidian-livesync/livesync-restapi:latest
+          ports:
+            - name: http
+              containerPort: 30012
+          env:
+            # Identifies this device among the synchronising devices. Change
+            # it per instance when several restapi instances share a remote.
+            - name: LIVESYNC_RESTAPI_DEVICE_NAME
+              value: "kubernetes-restapi"
+            # The pinned node identity of this device. Keep it stable for the
+            # lifetime of the instance so that restarts keep the same remote
+            # device, and make it unique across devices.
+            - name: LIVESYNC_RESTAPI_NODE_ID
+              value: "kubernetes-restapi-01"
+            - name: LIVESYNC_RESTAPI_PORT
+              value: "30012"
+            # One of: debug, verbose, info, notice, urgent.
+            - name: LIVESYNC_RESTAPI_LOG_LEVEL
+              value: "notice"
+          # The image defaults LIVESYNC_RESTAPI_DATABASE to /data, matching
+          # the volume mount below. The Secret carries the S3 frontend
+          # credential pair and the set-up configuration.
+          envFrom:
+            - secretRef:
+                name: livesync-restapi-secrets
+          volumeMounts:
+            - name: data
+              mountPath: /data
+          # The HTTP server starts only after the start-up checks — including
+          # the first unattended synchronisation — complete, so the startup
+          # probe allows several minutes before the other probes take over.
+          startupProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 10
+            failureThreshold: 60
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 30
+            failureThreshold: 3
+          resources:
+            requests:
+              cpu: 100m
+              memory: 256Mi
+            limits:
+              memory: 1Gi
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: livesync-restapi-data

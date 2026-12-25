@@ -93,7 +93,7 @@ Dated measurements, including the [Data Compression benchmark](specs_data_compre
 
 - [Development guide](../devs.md): build, module ownership, and release workflow.
 - [Contributing](../CONTRIBUTING.md): contribution and documentation checks.
-- Independent applications: [CLI](../src/apps/cli/README.md), [WebApp](../src/apps/webapp/README.md), and [WebPeer](../src/apps/webpeer/README.md).
+- Independent applications: [CLI](../src/apps/cli/README.md), [WebApp](../src/apps/webapp/README.md), [WebPeer](../src/apps/webpeer/README.md), and [restapi](../src/apps/restapi/README.md).
 - [Setup utilities](../utils/readme.md): provisioning and Setup URI generation.
 - [Review Harness](review_harness.md): bounded real-device observations and performance measurements.
 - [Test procedures](../test/README.md): choose the suite which owns the boundary being changed.

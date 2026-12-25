@@ -5,9 +5,11 @@
 # Dependencies — re-installed inside Docker
 node_modules/
 src/apps/cli/node_modules/
+src/apps/restapi/node_modules/
 
 # Pre-built CLI output — rebuilt inside Docker
 src/apps/cli/dist/
+src/apps/restapi/dist/
 
 # Obsidian plugin build outputs
 main.js

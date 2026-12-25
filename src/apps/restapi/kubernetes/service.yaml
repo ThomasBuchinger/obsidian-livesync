@@ -1,0 +1,16 @@
+# The restapi serves the home page, the S3-compatible file API, and the MCP
+# surface from one HTTP port. The Service exposes it inside the cluster; see
+# the README for exposing it beyond the cluster.
+apiVersion: v1
+kind: Service
+metadata:
+  name: livesync-restapi
+  labels:
+    app: livesync-restapi
+spec:
+  selector:
+    app: livesync-restapi
+  ports:
+    - name: http
+      port: 30012
+      targetPort: http

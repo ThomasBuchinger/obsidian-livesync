@@ -1,0 +1,251 @@
+# Build and push the restapi Docker image.
+#
+# The workflow builds the image only; it does not run the container. The
+# remote is supplied by the operator at run time through the set-up URI
+# environment variables, so no remote service is needed to build or publish.
+#
+# Image name: ghcr.io/<owner>/livesync-restapi
+# - Pushes to main tag the image 'edge'.
+# - Release tags '*.*.*-restapi' publish the version, major-minor, and
+#   'latest' tags. Pre-releases receive immutable version and SHA-qualified
+#   tags only.
+name: Build and Push restapi Docker Image
+
+on:
+    push:
+        branches:
+            - main
+        tags:
+            - "*.*.*-restapi"
+        paths:
+            - ".github/workflows/restapi-docker.yml"
+            - "src/apps/restapi/**"
+            - "!src/apps/restapi/**/*.md"
+            - "src/apps/cli/**"
+            - "!src/apps/cli/**/*.md"
+            - "src/LiveSyncBaseCore.ts"
+            - "src/common/**"
+            - "src/serviceFeatures/**"
+            - "src/serviceModules/**"
+            - "src/integrations/**"
+            - "src/modules/AbstractModule.ts"
+            - "src/modules/main/**"
+            - "src/modules/coreFeatures/**"
+            - "manifest.json"
+            - "tsconfig.json"
+            - "package.json"
+            - "package-lock.json"
+            - ".dockerignore"
+    pull_request:
+        paths:
+            - ".github/workflows/restapi-docker.yml"
+            - "src/apps/restapi/**"
+            - "!src/apps/restapi/**/*.md"
+            - "src/apps/cli/**"
+            - "!src/apps/cli/**/*.md"
+            - "src/LiveSyncBaseCore.ts"
+            - "src/common/**"
+            - "src/serviceFeatures/**"
+            - "src/serviceModules/**"
+            - "src/integrations/**"
+            - "src/modules/AbstractModule.ts"
+            - "src/modules/main/**"
+            - "src/modules/coreFeatures/**"
+            - "manifest.json"
+            - "tsconfig.json"
+            - "package.json"
+            - "package-lock.json"
+            - ".dockerignore"
+    workflow_dispatch:
+        inputs:
+            dry_run:
+                description: Build and run only (do not push images to GHCR)
+                required: false
+                type: boolean
+                default: true
+
+concurrency:
+    group: restapi-docker-${{ github.ref }}
+    cancel-in-progress: false
+
+permissions:
+    contents: read
+
+jobs:
+    metadata:
+        name: Select image publication metadata
+        runs-on: ubuntu-24.04
+        timeout-minutes: 5
+        permissions:
+            contents: read
+        outputs:
+            image: ${{ steps.meta.outputs.image }}
+            tags: ${{ steps.meta.outputs.tags }}
+            push: ${{ steps.meta.outputs.push }}
+        steps:
+            - name: Checkout
+              uses: actions/checkout@v5
+
+            - name: Derive image tag
+              id: meta
+              env:
+                  REF: ${{ github.ref }}
+                  EVENT_NAME: ${{ github.event_name }}
+                  DRY_RUN: ${{ inputs.dry_run }}
+              run: |
+                  VERSION=$(jq -r '.version' manifest.json)
+                  if [[ "${REF}" == refs/tags/*-restapi ]]; then
+                      # restapi releases use their Git tag independently of the plug-in version.
+                      VERSION="${REF#refs/tags/}"
+                      VERSION="${VERSION%-restapi}"
+                      if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z]+([.-][0-9A-Za-z]+)*)?$ ]]; then
+                          printf 'Invalid restapi release tag: %s\n' "$REF" >&2
+                          exit 1
+                      fi
+                  fi
+                  MAJOR_MINOR=$(echo "${VERSION}" | cut -d. -f1,2)
+                  SHORT_SHA=$(git rev-parse --short HEAD)
+                  IMAGE="ghcr.io/${{ github.repository_owner }}/livesync-restapi"
+
+                  # Build tag list based on the event and git ref
+                  TAGS=""
+                  if [[ "${REF}" == refs/tags/* ]]; then
+                      if [[ "${VERSION}" == *-* ]]; then
+                          # Pre-release builds must not advance stable moving tags.
+                          TAGS="${IMAGE}:${VERSION}-restapi,${IMAGE}:${VERSION}-sha-${SHORT_SHA}-restapi"
+                      else
+                          # Stable release builds
+                          TAGS="${IMAGE}:${VERSION}-restapi,${IMAGE}:${MAJOR_MINOR}-restapi,${IMAGE}:latest,${IMAGE}:${VERSION}-sha-${SHORT_SHA}-restapi"
+                      fi
+                  elif [[ "${REF}" == refs/heads/main ]]; then
+                      # Bleeding-edge builds
+                      TAGS="${IMAGE}:edge"
+                  else
+                      # Other branches / manual run fallback
+                      TAGS="${IMAGE}:${VERSION}-dev-sha-${SHORT_SHA}-restapi"
+                  fi
+
+                  # Determine if the image should be pushed
+                  PUSH="true"
+                  if [[ "${EVENT_NAME}" == "workflow_dispatch" ]]; then
+                      if [[ "${DRY_RUN}" == "true" ]]; then
+                          PUSH="false"
+                      fi
+                  fi
+
+                  echo "image=${IMAGE}" >> "$GITHUB_OUTPUT"
+                  echo "tags=${TAGS}" >> "$GITHUB_OUTPUT"
+                  echo "push=${PUSH}" >> "$GITHUB_OUTPUT"
+
+    publish-images:
+        name: Prepare image publication (${{ matrix.arch }})
+        needs: [metadata]
+        if: ${{ github.event_name != 'pull_request' }}
+        runs-on: ${{ matrix.runner }}
+        timeout-minutes: 30
+        permissions:
+            contents: read
+            packages: write
+        strategy:
+            fail-fast: false
+            matrix:
+                include:
+                    - arch: amd64
+                      runner: ubuntu-24.04
+                    - arch: arm64
+                      runner: ubuntu-24.04-arm
+        steps:
+            - name: Checkout
+              uses: actions/checkout@v5
+
+            - name: Log in to GitHub Container Registry
+              if: needs.metadata.outputs.push == 'true'
+              uses: docker/login-action@v4
+              with:
+                  registry: ghcr.io
+                  username: ${{ github.actor }}
+                  password: ${{ secrets.GITHUB_TOKEN }}
+
+            - name: Set up Docker Buildx
+              uses: docker/setup-buildx-action@v4
+
+            - name: Build and push the architecture image
+              id: image
+              uses: docker/build-push-action@v7
+              with:
+                  context: .
+                  file: src/apps/restapi/Dockerfile
+                  platforms: linux/${{ matrix.arch }}
+                  outputs: type=image,name=${{ needs.metadata.outputs.image }},push-by-digest=true,name-canonical=true,push=${{ needs.metadata.outputs.push }}
+                  cache-from: type=gha,scope=restapi-image-${{ matrix.arch }}
+                  cache-to: type=gha,scope=restapi-image-${{ matrix.arch }},mode=max
+
+            - name: Record image digest
+              env:
+                  ARCH: ${{ matrix.arch }}
+                  DIGEST: ${{ steps.image.outputs.digest }}
+              run: |
+                  mkdir -p "$RUNNER_TEMP/restapi-digests"
+                  echo "$DIGEST" > "$RUNNER_TEMP/restapi-digests/$ARCH.txt"
+
+            - name: Upload image digest
+              uses: actions/upload-artifact@v6
+              with:
+                  name: restapi-docker-digest-${{ matrix.arch }}
+                  path: ${{ runner.temp }}/restapi-digests/
+                  if-no-files-found: error
+                  overwrite: true
+                  retention-days: 1
+
+    manifest:
+        name: Finalise multi-platform image
+        needs: [metadata, publish-images]
+        if: ${{ github.event_name != 'pull_request' }}
+        runs-on: ubuntu-24.04
+        timeout-minutes: 10
+        permissions:
+            contents: read
+            packages: write
+        steps:
+            - name: Download image digests
+              uses: actions/download-artifact@v8
+              with:
+                  pattern: restapi-docker-digest-*
+                  merge-multiple: true
+                  path: ${{ runner.temp }}/restapi-digests/
+
+            - name: Log in to GitHub Container Registry
+              if: needs.metadata.outputs.push == 'true'
+              uses: docker/login-action@v4
+              with:
+                  registry: ghcr.io
+                  username: ${{ github.actor }}
+                  password: ${{ secrets.GITHUB_TOKEN }}
+
+            - name: Set up Docker Buildx
+              uses: docker/setup-buildx-action@v4
+
+            - name: Assemble image publication
+              env:
+                  IMAGE: ${{ needs.metadata.outputs.image }}
+                  IMAGE_TAGS: ${{ needs.metadata.outputs.tags }}
+                  PUSH: ${{ needs.metadata.outputs.push }}
+              shell: bash
+              run: |
+                  set -euo pipefail
+                  REFERENCES=()
+                  for digestFile in "$RUNNER_TEMP"/restapi-digests/*.txt; do
+                      REFERENCES+=("${IMAGE}@$(cat "$digestFile")")
+                  done
+                  IFS=',' read -ra TAGS <<< "$IMAGE_TAGS"
+                  TAG_ARGS=()
+                  for tag in "${TAGS[@]}"; do
+                      TAG_ARGS+=(--tag "$tag")
+                  done
+                  if [[ "$PUSH" == "true" ]]; then
+                      docker buildx imagetools create "${TAG_ARGS[@]}" "${REFERENCES[@]}"
+                  else
+                      printf 'Dry run: both architecture images built; publication skipped.\n'
+                      printf 'Image: %s\n' "${REFERENCES[@]}"
+                      printf 'Tag: %s\n' "${TAGS[@]}"
+                  fi

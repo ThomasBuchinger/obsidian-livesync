@@ -19,6 +19,7 @@ import { NodeServiceContext, NodeServiceHub } from "@/apps/cli/services/NodeServ
 import { LiveSyncBaseCore, type StartupDatabaseOptions } from "@/LiveSyncBaseCore";
 import type { InjectableSettingService } from "@vrtmrz/livesync-commonlib/compat/services/implements/injectable/InjectableSettingService";
 import { initialiseServiceModulesCLI } from "@/apps/cli/serviceModules/CLIServiceModules";
+import { registerDatabaseOpenAfterSettings } from "@/serviceFeatures/startupDatabase";
 import type { ObsidianLiveSyncSettings } from "@vrtmrz/livesync-commonlib/compat/common/types";
 import { withOwnedRemoteResource } from "@/common/core/replication/ownedRemoteResource";
 import { writeStderrLine } from "@/apps/cli/cliOutput";
@@ -178,6 +179,10 @@ async function bootRestApiCore(standardIo: StandardIo, options: RestApiOptions, 
                 }
                 return await Promise.resolve(true);
             }, -1);
+            // Open the local database after the settings-load handlers, as the
+            // CLI and the WebApp do: the start-up checks below read the local
+            // database before the replicator is configured.
+            registerDatabaseOpenAfterSettings(core);
         },
         RESTAPI_STARTUP_DATABASE_OPTIONS
     );
