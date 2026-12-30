@@ -2,6 +2,8 @@
 
 This PRD builds on the groundwork in **PRD 001** (the restapi host) and the gateway specified in **PRD 002** (the S3-compatible file API). Both wire surfaces call the gateway and nothing else; the amendment to the gateway's operation count is recorded in the content-search decision record (`docs/adr/2026_12_mcp_content_search_gateway_operation.md`).
 
+Extension note: **PRD 004** (restapi — kanban board tools) admits three further tools on this surface — `kanban_list_items`, `kanban_add_item`, `kanban_move_item` — extending the admitted set from eight to eleven. The scope statements below record the original eight-tool decision and are preserved as written.
+
 ## Problem Statement
 
 I share my Vault across my devices with Self-hosted LiveSync, end-to-end encrypted over a central remote. AI agents are now my first-class consumers of that Vault: they answer questions about my notes, draft appendings, and reorganise text through tool interfaces they already understand. The S3 surface of PRD 002 serves file-oriented integrations, but it speaks a wire protocol no agent runtime speaks natively, and it offers a single all-or-nothing credential: an agent that can sign requests can read, write, and delete every file in the Vault.

@@ -29,11 +29,13 @@ import {
     truncateMatchLine,
     type McpPathPermissions,
 } from "./mcpPolicy";
+import { addBoardItem, listBoardItems, moveBoardItems, parseBoard, serializeBoard } from "./mcpKanban";
 
 /**
- * The MCP tool layer: the eight admitted tool definitions and their thin
- * handlers over the gateway. It holds no policy of its own beyond delegating to
- * the policy pure functions (mcpPolicy): parameter validation, permission
+ * The MCP tool layer: the eleven admitted tool definitions and their thin
+ * handlers over the gateway. It holds no policy of its own beyond delegating
+ * to the policy pure functions (mcpPolicy), the kanban board parser
+ * (mcpKanban), and the result-shaping rules: parameter validation, permission
  * checks, gateway calls, and result shaping. The wire adapter (mcpAdapter)
  * mounts these tools and checks the bearer token; it holds no policy either.
  *
@@ -141,6 +143,24 @@ function optionalBooleanArgument(args: ToolArguments, name: string, fallback: bo
 }
 
 /**
+ * Read a required array-of-integers argument. The shape check is the argument
+ * layer's; emptiness, duplicates, and existence are board policy, decided by
+ * the kanban board parser.
+ */
+function requiredIntegerArrayArgument(args: ToolArguments, name: string): ArgumentRead<number[]> {
+    const value = args[name];
+    if (!Array.isArray(value)) return invalidArgument(name, "is required and must be a list of whole numbers");
+    const numbers: number[] = [];
+    for (const entry of value) {
+        if (typeof entry !== "number" || !Number.isInteger(entry)) {
+            return { ok: false, message: `The argument '${name}' must be a list of whole numbers.` };
+        }
+        numbers.push(entry);
+    }
+    return { ok: true, value: numbers };
+}
+
+/**
  * List every document beneath a prefix, paginating through the gateway's
  * continuation tokens until the listing is exhausted. Each page costs one
  * synchronisation: the tools answer from the remote's current state, and
@@ -169,7 +189,7 @@ async function listAllDocuments(gateway: Gateway, prefix: string): Promise<Gatew
     }
 }
 
-// The eight handlers, one per admitted tool. Creating notes, moving, renaming,
+// The eleven handlers, one per admitted tool. Creating notes, moving, renaming,
 // and deleting are deliberately absent: the note tools refuse absent files, so
 // an agent cannot bootstrap a new note through this surface.
 
@@ -356,7 +376,101 @@ async function recentNotes(args: ToolArguments, context: McpToolContext): Promis
     return toolResult({ notes: capItems(notes, limitArgument.value) });
 }
 
-// The eight admitted tool definitions: the binding contract, with snake_case
+async function kanbanListItems(args: ToolArguments, context: McpToolContext): Promise<CallToolResult> {
+    const pathArgument = requiredStringArgument(args, "path");
+    if (!pathArgument.ok) return toolError("invalid-arguments", pathArgument.message);
+    const archiveArgument = optionalBooleanArgument(args, "archive", false);
+    if (!archiveArgument.ok) return toolError("invalid-arguments", archiveArgument.message);
+    const vaultPath = normalizeVaultPathInput(pathArgument.value);
+    if (vaultPath === undefined) return invalidPathArgument(pathArgument.value);
+    if (!canReadPath(context.permissions, vaultPath)) return permissionDeniedForPath(vaultPath);
+    if (!isNotePath(vaultPath)) return notANote(vaultPath);
+
+    // The listing answers from the remote's current state: the gateway
+    // synchronises before the read, and the parser refuses a note which is
+    // not a board rather than masquerading as an empty board.
+    const content = await context.gateway.getObject(undefined, vaultPath);
+    if (!content.ok) {
+        if (content.reason === "not-found") return absentNote(vaultPath);
+        return gatewayFailure(content);
+    }
+    const parsed = parseBoard(content.value.body.toString("utf-8"));
+    if (!parsed.ok) return toolError("not-a-board", parsed.detail);
+    return toolResult({ path: vaultPath, items: listBoardItems(parsed.value, archiveArgument.value) });
+}
+
+async function kanbanAddItem(args: ToolArguments, context: McpToolContext): Promise<CallToolResult> {
+    const pathArgument = requiredStringArgument(args, "path");
+    if (!pathArgument.ok) return toolError("invalid-arguments", pathArgument.message);
+    const textArgument = requiredStringArgument(args, "text");
+    if (!textArgument.ok) return toolError("invalid-arguments", textArgument.message);
+    const columnArgument = optionalStringArgument(args, "column_name");
+    if (!columnArgument.ok) return toolError("invalid-arguments", columnArgument.message);
+    const prependArgument = optionalBooleanArgument(args, "prepend", false);
+    if (!prependArgument.ok) return toolError("invalid-arguments", prependArgument.message);
+    const vaultPath = normalizeVaultPathInput(pathArgument.value);
+    if (vaultPath === undefined) return invalidPathArgument(pathArgument.value);
+    if (!canWritePath(context.permissions, vaultPath)) return permissionDeniedForPath(vaultPath);
+    if (!isNotePath(vaultPath)) return notANote(vaultPath);
+
+    // The read-modify-write shape `append_note` established: read the content
+    // and its revision, mutate, then write with the read revision as the
+    // internal If-Match. A racing change fails the write cleanly, with the
+    // remote's state standing.
+    const existing = await context.gateway.getObject(undefined, vaultPath);
+    if (!existing.ok) {
+        if (existing.reason === "not-found") return absentNote(vaultPath);
+        return gatewayFailure(existing);
+    }
+    const parsed = parseBoard(existing.value.body.toString("utf-8"));
+    if (!parsed.ok) return toolError("not-a-board", parsed.detail);
+    // The column defaults to the board's first column: a parameter default,
+    // not board policy.
+    const columnName = columnArgument.value ?? parsed.value.columns[0].name;
+    const mutated = addBoardItem(parsed.value, columnName, textArgument.value, prependArgument.value);
+    if (!mutated.ok) return toolError("invalid-arguments", mutated.detail);
+    const written = await context.gateway.putObject(undefined, vaultPath, Buffer.from(serializeBoard(mutated.value), "utf-8"), {
+        ifMatch: { wildcard: false, revisions: [existing.value.revision] },
+    });
+    if (!written.ok) return gatewayFailure(written);
+    // The refreshed listing is computed from the mutated in-memory state: the
+    // verified write already carries the bytes upstream, and a re-read would
+    // cost another full synchronisation and add nothing. Mutation answers
+    // hide archive items regardless.
+    return toolResult({ path: vaultPath, items: listBoardItems(mutated.value, false) });
+}
+
+async function kanbanMoveItem(args: ToolArguments, context: McpToolContext): Promise<CallToolResult> {
+    const pathArgument = requiredStringArgument(args, "path");
+    if (!pathArgument.ok) return toolError("invalid-arguments", pathArgument.message);
+    const numbersArgument = requiredIntegerArrayArgument(args, "numbers");
+    if (!numbersArgument.ok) return toolError("invalid-arguments", numbersArgument.message);
+    const columnArgument = requiredStringArgument(args, "column_name");
+    if (!columnArgument.ok) return toolError("invalid-arguments", columnArgument.message);
+    const prependArgument = optionalBooleanArgument(args, "prepend", false);
+    if (!prependArgument.ok) return toolError("invalid-arguments", prependArgument.message);
+    const vaultPath = normalizeVaultPathInput(pathArgument.value);
+    if (vaultPath === undefined) return invalidPathArgument(pathArgument.value);
+    if (!canWritePath(context.permissions, vaultPath)) return permissionDeniedForPath(vaultPath);
+    if (!isNotePath(vaultPath)) return notANote(vaultPath);
+
+    const existing = await context.gateway.getObject(undefined, vaultPath);
+    if (!existing.ok) {
+        if (existing.reason === "not-found") return absentNote(vaultPath);
+        return gatewayFailure(existing);
+    }
+    const parsed = parseBoard(existing.value.body.toString("utf-8"));
+    if (!parsed.ok) return toolError("not-a-board", parsed.detail);
+    const mutated = moveBoardItems(parsed.value, numbersArgument.value, columnArgument.value, prependArgument.value);
+    if (!mutated.ok) return toolError("invalid-arguments", mutated.detail);
+    const written = await context.gateway.putObject(undefined, vaultPath, Buffer.from(serializeBoard(mutated.value), "utf-8"), {
+        ifMatch: { wildcard: false, revisions: [existing.value.revision] },
+    });
+    if (!written.ok) return gatewayFailure(written);
+    return toolResult({ path: vaultPath, items: listBoardItems(mutated.value, false) });
+}
+
+// The eleven admitted tool definitions: the binding contract, with snake_case
 // parameter names. The schemas are plain JSON Schema; the tool layer validates
 // the arguments itself and answers a typed error.
 
@@ -473,6 +587,47 @@ const MCP_TOOL_DEFINITIONS: McpToolDefinition[] = [
         },
         annotations: { readOnlyHint: true },
     },
+    {
+        name: "kanban_list_items",
+        description: "List the items of a kanban board note, each with its number, its column name, and its text. Archive column items are hidden by default; set archive to include them. Item numbers are positional and shift after every mutation, so list the board again after a mutation to act on the current numbers. Refuses a note which is not a board, and absent files.",
+        inputSchema: {
+            type: "object",
+            properties: {
+                path: { type: "string", description: "The Vault-relative path of the board note." },
+                archive: { type: "boolean", default: false, description: "Whether to include the Archive column's items. Defaults to false." },
+            },
+            required: ["path"],
+        },
+        annotations: { readOnlyHint: true },
+    },
+    {
+        name: "kanban_add_item",
+        description: "Add an item to a kanban board note in one verified write. The item lands in the named column, or in the board's first column when column_name is omitted; prepend places it above the column's existing items. An item written into a complete column is checked. Answers with the refreshed item listing; item numbers are ephemeral and shift after every mutation, so list the board again before a second mutation.",
+        inputSchema: {
+            type: "object",
+            properties: {
+                path: { type: "string", description: "The Vault-relative path of the board note." },
+                text: { type: "string", description: "The item's text; must not be empty." },
+                column_name: { type: "string", description: "The target column's name, matched case-insensitively. Defaults to the board's first column." },
+                prepend: { type: "boolean", default: false, description: "Whether to insert the item above the column's existing items. Defaults to false." },
+            },
+            required: ["path", "text"],
+        },
+    },
+    {
+        name: "kanban_move_item",
+        description: "Move one or more items to another column of a kanban board note in a single verified write. numbers is always a list of integers, even for a single-item move. Moved items are re-rendered to match the target column, and prepend places them above the target column's existing items. Answers with the refreshed item listing; item numbers are ephemeral and shift after every mutation, so call kanban_list_items again before a second mutation.",
+        inputSchema: {
+            type: "object",
+            properties: {
+                path: { type: "string", description: "The Vault-relative path of the board note." },
+                numbers: { type: "array", items: { type: "integer" }, description: "The item numbers to move; even a single-item move passes a one-element list." },
+                column_name: { type: "string", description: "The target column's name, matched case-insensitively." },
+                prepend: { type: "boolean", default: false, description: "Whether to place the moved items above the target column's existing items. Defaults to false." },
+            },
+            required: ["path", "numbers", "column_name"],
+        },
+    },
 ];
 
 const MCP_TOOL_HANDLERS: Readonly<Record<string, ToolHandler>> = {
@@ -484,6 +639,9 @@ const MCP_TOOL_HANDLERS: Readonly<Record<string, ToolHandler>> = {
     search_note_content: searchNoteContent,
     list_vault: listVault,
     recent_notes: recentNotes,
+    kanban_list_items: kanbanListItems,
+    kanban_add_item: kanbanAddItem,
+    kanban_move_item: kanbanMoveItem,
 };
 
 /**
