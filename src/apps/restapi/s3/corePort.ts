@@ -1,7 +1,7 @@
 import { NO_INTERACTION, replicationFailed, type ReplicationOutcome } from "@vrtmrz/livesync-commonlib/replication";
 import { REMOTE_COUCHDB, REMOTE_MINIO, type FilePathWithPrefix, type ObsidianLiveSyncSettings, type UXFileInfo } from "@vrtmrz/livesync-commonlib/compat/common/types";
-import { stripAllPrefixes } from "@vrtmrz/livesync-commonlib/compat/string_and_binary/path";
-import { createBlob } from "@vrtmrz/livesync-commonlib/compat/common/utils";
+import { isPlainText, stripAllPrefixes } from "@vrtmrz/livesync-commonlib/compat/string_and_binary/path";
+import { createBlob, createTextBlob } from "@vrtmrz/livesync-commonlib/compat/common/utils";
 import type { LiveSyncBaseCore } from "@/LiveSyncBaseCore";
 import type { NodeServiceContext } from "@/apps/cli/services/NodeServiceHub";
 import { createNodeIdentityDatabase, seedNodeIdentity } from "@/apps/restapi/nodeIdentity";
@@ -51,6 +51,13 @@ function toVaultKey(documentPath: string): string {
     return stripped.startsWith("/") ? stripped.slice(1) : stripped;
 }
 
+/**
+ * Compose the stored document for a body write. The blob kind must follow the
+ * Vault path's extension: the core encodes chunk payloads by the blob's MIME
+ * type (text/plain as raw text, anything else as base64) while readers decide
+ * by the path extension, so a text-extension path stored with a binary blob
+ * reads back as base64 text and other clients reject the file as corrupted.
+ */
 function buildFileInfo(vaultPath: string, body: Buffer): UXFileInfo {
     return {
         name: vaultPath.split("/").pop() ?? vaultPath,
@@ -61,7 +68,7 @@ function buildFileInfo(vaultPath: string, body: Buffer): UXFileInfo {
             mtime: Date.now(),
             type: "file",
         },
-        body: createBlob(new Uint8Array(body)),
+        body: isPlainText(vaultPath) ? createTextBlob(body.toString("utf-8")) : createBlob(new Uint8Array(body)),
     };
 }
 
