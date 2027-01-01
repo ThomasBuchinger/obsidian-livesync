@@ -119,6 +119,23 @@ describe("parseBoard", () => {
         const spaced = parseFixture("## Inbox\n\n- [ ]   spaced text   \n");
         expect(spaced.items[0].text).toBe("spaced text");
     });
+
+    it("carries a multi-line item's <br> content in the item text", () => {
+        // A multi-line item is one physical line whose line breaks are stored
+        // as <br> tags: the whole line is the item, breaks and nested-list
+        // segments and all.
+        const board = parseFixture(
+            [
+                "## To Do",
+                "",
+                "- [ ] test item 1<br><br>multiline test<br><br>* nested list 1<br>* nested list 2",
+                "- [ ] plain item",
+            ].join("\n"),
+        );
+        expect(board.items).toHaveLength(2);
+        expect(board.items[0].text).toBe("test item 1<br><br>multiline test<br><br>* nested list 1<br>* nested list 2");
+        expect(board.items[1].text).toBe("plain item");
+    });
 });
 
 describe("serializeBoard", () => {
@@ -263,6 +280,40 @@ describe("moveBoardItems", () => {
             { number: 2, column_name: "Doing", text: "in progress" },
             { number: 3, column_name: "Done", text: "finished work" },
             { number: 4, column_name: "Done", text: "first task" },
+        ]);
+    });
+
+    it("moves a multi-line item whole: every <br> segment travels with it", () => {
+        // The multi-line item is a single physical line, so the move lifts the
+        // whole line into the target column: no <br> segment is left behind in
+        // the source column, and the mark is re-rendered from the target.
+        const board = parseFixture(
+            [
+                "## To Do",
+                "",
+                "- [ ] plain item",
+                "- [ ] test item 1<br><br>multiline test<br><br>* nested list 1<br>* nested list 2",
+                "",
+                "## Done",
+                "**Complete**",
+                "",
+                "- [x] finished work",
+            ].join("\n"),
+        );
+        const mutated = moveBoardItems(board, [2], "Done", false);
+        expect(mutated.ok).toBe(true);
+        if (!mutated.ok) return;
+        expect(serializeBoard(mutated.value)).toContain(
+            "- [x] test item 1<br><br>multiline test<br><br>* nested list 1<br>* nested list 2",
+        );
+        expect(listBoardItems(mutated.value, false)).toEqual([
+            { number: 1, column_name: "To Do", text: "plain item" },
+            { number: 2, column_name: "Done", text: "finished work" },
+            {
+                number: 3,
+                column_name: "Done",
+                text: "test item 1<br><br>multiline test<br><br>* nested list 1<br>* nested list 2",
+            },
         ]);
     });
 
